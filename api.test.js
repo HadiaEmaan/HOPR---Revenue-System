@@ -145,6 +145,112 @@ test('static pages remain available when database initialization fails', async t
   assert.match(serverError, /code: 'SQLITE_NOTADB'/);
 });
 
+test('concurrent cold-start API requests share schema initialization', async t => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hopr-pms-init-singleflight-test-'));
+  const port = await new Promise((resolve, reject) => {
+    const probe = net.createServer();
+    probe.once('error', reject);
+    probe.listen(0, '127.0.0.1', () => {
+      const selectedPort = probe.address().port;
+      probe.close(error => error ? reject(error) : resolve(selectedPort));
+    });
+  });
+  const serverBootstrap = "const http = require('node:http'); const handler = require('./server'); http.createServer(handler).listen(Number(process.env.PORT), '127.0.0.1');";
+  const childEnv = { ...process.env, PORT: String(port), PMS_DB_PATH: path.join(tempDir, 'clinic.sqlite'), NODE_ENV: 'test' };
+  delete childEnv.VERCEL;
+  delete childEnv.TURSO_DATABASE_URL;
+  delete childEnv.TURSO_AUTH_TOKEN;
+  delete childEnv.PMS_ADMIN_EMAIL;
+  delete childEnv.PMS_ADMIN_PASSWORD;
+  const child = spawn(process.execPath, ['-e', serverBootstrap], {
+    cwd: __dirname,
+    env: childEnv,
+    stdio: ['ignore', 'ignore', 'pipe']
+  });
+  let serverError = '';
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', chunk => { serverError += chunk; });
+  t.after(async () => {
+    if (child.exitCode === null) {
+      child.kill();
+      await new Promise(resolve => child.once('exit', resolve));
+    }
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  const baseUrl = `http://127.0.0.1:${port}`;
+  let ready = false;
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    if (child.exitCode !== null) break;
+    try {
+      const response = await fetch(baseUrl);
+      if (response.status === 200) {
+        ready = true;
+        break;
+      }
+    } catch { await new Promise(resolve => setTimeout(resolve, 50)); }
+  }
+  assert.equal(ready, true, `server did not start: ${serverError}`);
+
+  const responses = await Promise.all(Array.from({ length: 8 }, () => fetch(`${baseUrl}/api/setup-status`)));
+  assert.ok(responses.every(response => response.status === 200), serverError);
+  const payloads = await Promise.all(responses.map(response => response.json()));
+  assert.ok(payloads.every(payload => payload.setupRequired === true));
+});
+
+test('failed initialization clears its single-flight promise for the next request', async t => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hopr-pms-init-retry-test-'));
+  const port = await new Promise((resolve, reject) => {
+    const probe = net.createServer();
+    probe.once('error', reject);
+    probe.listen(0, '127.0.0.1', () => {
+      const selectedPort = probe.address().port;
+      probe.close(error => error ? reject(error) : resolve(selectedPort));
+    });
+  });
+  const serverBootstrap = "const http = require('node:http'); const handler = require('./server'); http.createServer((request, response) => { if (request.headers['x-reset-bootstrap-env']) process.env.PMS_ADMIN_EMAIL = ''; handler(request, response); }).listen(Number(process.env.PORT), '127.0.0.1');";
+  const childEnv = { ...process.env, PORT: String(port), PMS_DB_PATH: path.join(tempDir, 'clinic.sqlite'), NODE_ENV: 'test', PMS_ADMIN_EMAIL: 'bootstrap@example.test' };
+  delete childEnv.VERCEL;
+  delete childEnv.TURSO_DATABASE_URL;
+  delete childEnv.TURSO_AUTH_TOKEN;
+  delete childEnv.PMS_ADMIN_PASSWORD;
+  const child = spawn(process.execPath, ['-e', serverBootstrap], {
+    cwd: __dirname,
+    env: childEnv,
+    stdio: ['ignore', 'ignore', 'pipe']
+  });
+  let serverError = '';
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', chunk => { serverError += chunk; });
+  t.after(async () => {
+    if (child.exitCode === null) {
+      child.kill();
+      await new Promise(resolve => child.once('exit', resolve));
+    }
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  const baseUrl = `http://127.0.0.1:${port}`;
+  let ready = false;
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    if (child.exitCode !== null) break;
+    try {
+      const response = await fetch(baseUrl);
+      if (response.status === 200) {
+        ready = true;
+        break;
+      }
+    } catch { await new Promise(resolve => setTimeout(resolve, 50)); }
+  }
+  assert.equal(ready, true, `server did not start: ${serverError}`);
+
+  const failedAttempts = await Promise.all(Array.from({ length: 3 }, () => fetch(`${baseUrl}/api/setup-status`)));
+  assert.ok(failedAttempts.every(response => response.status === 500), serverError);
+  const retryResponse = await fetch(`${baseUrl}/api/setup-status`, { headers: { 'x-reset-bootstrap-env': 'true' } });
+  assert.equal(retryResponse.status, 200, serverError);
+  assert.equal((await retryResponse.json()).setupRequired, true);
+});
+
 test('server handler reconstructs rewritten setup-status and login routes', async t => {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hopr-pms-rewrite-test-'));
   const port = await new Promise((resolve, reject) => {

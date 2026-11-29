@@ -73,6 +73,7 @@ if (process.env.VERCEL && (!tursoDatabaseUrl || !tursoAuthToken)) {
 const databaseUrl = tursoDatabaseUrl || pathToFileURL(dbPath).href;
 const databaseRequestTimeoutMs = 20000;
 let initializingDatabase = false;
+let initPromise = null;
 
 function databaseFetch(request) {
   if (!initializingDatabase || !process.env.VERCEL) return globalThis.fetch(request);
@@ -339,12 +340,17 @@ await db.exec(`
 
 await db.exec("UPDATE users SET role = 'manager' WHERE role = 'reception'");
 
-const auditColumns = await db.prepare('PRAGMA table_info(audit_log)').all();
+const [auditColumns, invoiceColumns, patientColumns, appointmentColumns, paymentColumns] = await Promise.all([
+  db.prepare('PRAGMA table_info(audit_log)').all(),
+  db.prepare('PRAGMA table_info(invoices)').all(),
+  db.prepare('PRAGMA table_info(patients)').all(),
+  db.prepare('PRAGMA table_info(appointments)').all(),
+  db.prepare('PRAGMA table_info(payments)').all()
+]);
 if (!auditColumns.some(column => column.name === 'details_json')) {
   await db.exec('ALTER TABLE audit_log ADD COLUMN details_json TEXT');
 }
 
-const invoiceColumns = await db.prepare('PRAGMA table_info(invoices)').all();
 if (!invoiceColumns.some(column => column.name === 'printed_invoice_json')) {
   await db.exec('ALTER TABLE invoices ADD COLUMN printed_invoice_json TEXT');
 }
@@ -355,7 +361,6 @@ if (!invoiceColumns.some(column => column.name === 'printed_by')) {
   await db.exec('ALTER TABLE invoices ADD COLUMN printed_by TEXT REFERENCES users(id)');
 }
 
-const patientColumns = await db.prepare('PRAGMA table_info(patients)').all();
 if (!patientColumns.some(column => column.name === 'membership_id')) {
   await db.exec("ALTER TABLE patients ADD COLUMN membership_id TEXT NOT NULL DEFAULT '' COLLATE NOCASE");
 }
@@ -368,7 +373,6 @@ if (!patientColumns.some(column => column.name === 'sessions_prescribed')) {
 if (!patientColumns.some(column => column.name === 'sessions_reception_updated')) {
   await db.exec('ALTER TABLE patients ADD COLUMN sessions_reception_updated INTEGER NOT NULL DEFAULT 0 CHECK (sessions_reception_updated IN (0,1))');
 }
-const appointmentColumns = await db.prepare('PRAGMA table_info(appointments)').all();
 if (!appointmentColumns.some(column => column.name === 'visit_category')) {
   await db.exec("ALTER TABLE appointments ADD COLUMN visit_category TEXT NOT NULL DEFAULT ''");
 }
@@ -383,7 +387,6 @@ if (!appointmentColumns.some(column => column.name === 'session_number')) {
 }
 await db.exec('DROP INDEX IF EXISTS patients_membership_id_unique');
 await db.exec("CREATE UNIQUE INDEX IF NOT EXISTS patients_gymkhana_membership_id_unique ON patients(membership_id COLLATE NOCASE) WHERE membership_id != '' AND membership_source = 'gymkhana'");
-const paymentColumns = await db.prepare('PRAGMA table_info(payments)').all();
 if (!paymentColumns.some(column => column.name === 'payment_status')) {
   await db.exec("ALTER TABLE payments ADD COLUMN payment_status TEXT NOT NULL DEFAULT 'Paid' CHECK (payment_status IN ('Paid','Unpaid'))");
   await db.exec("UPDATE payments SET payment_status = 'Unpaid' WHERE payment_mode = 'Unpaid'");
@@ -462,16 +465,20 @@ function databaseEndpointForLogs() {
 
 function isNetworkDatabaseError(error) {
   return errorCauseChain(error).some(cause =>
-    cause.code === 'ETIMEDOUT'
+    cause.name === 'TimeoutError'
+    || cause.code === 'ETIMEDOUT'
+    || cause.code === 23
     || (typeof cause.code === 'string' && cause.code.startsWith('UND_ERR_'))
-    || /fetch failed/i.test(cause.message || '')
+    || /fetch failed|operation was aborted due to timeout/i.test(cause.message || '')
   );
 }
 
 function isRetryableDatabaseError(error) {
   return errorCauseChain(error).some(cause =>
-    ['ETIMEDOUT', 'ECONNRESET', 'ECONNREFUSED', 'EAI_AGAIN', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_SOCKET', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT'].includes(cause.code)
-    || /fetch failed/i.test(cause.message || '')
+    cause.name === 'TimeoutError'
+    || cause.code === 23
+    || ['ETIMEDOUT', 'ECONNRESET', 'ECONNREFUSED', 'EAI_AGAIN', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_SOCKET', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT'].includes(cause.code)
+    || /fetch failed|operation was aborted due to timeout/i.test(cause.message || '')
   );
 }
 
@@ -491,39 +498,11 @@ function errorDetails(error) {
   };
 }
 
-async function initializeSchemaWithRetry() {
-  const maxAttempts = 2;
-  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-    try {
-      await initializeSchema();
-      return;
-    } catch (error) {
-      const networkError = isNetworkDatabaseError(error);
-      const retryScheduled = networkError && isRetryableDatabaseError(error) && attempt < maxAttempts;
-      if (networkError) {
-        console.error('[pms-schema-network-error]', JSON.stringify({
-          attempt,
-          maxAttempts,
-          retryScheduled,
-          requestTimeoutMs: databaseRequestTimeoutMs,
-          endpoint: databaseEndpointForLogs(),
-          ...errorDetails(error)
-        }));
-      }
-      if (!retryScheduled) {
-        error.schemaInitAttempts = attempt;
-        throw error;
-      }
-      await new Promise(resolve => setTimeout(resolve, 250));
-    }
-  }
-}
-
-const dbReady = requestContext.run({ transaction: null }, async () => {
+async function initializeDatabase() {
   let initializationPhase = 'schema initialization';
   initializingDatabase = true;
   try {
-    await initializeSchemaWithRetry();
+    await initializeSchema();
     initializationPhase = 'admin bootstrap';
     await bootstrapAdmin();
   } catch (error) {
@@ -532,13 +511,53 @@ const dbReady = requestContext.run({ transaction: null }, async () => {
   } finally {
     initializingDatabase = false;
   }
-});
-dbReady.catch(error => {
-  console.error('[pms-database-initialization-failed]', {
-    initializationPhase: error.initializationPhase,
-    ...errorDetails(error)
-  });
-});
+}
+
+async function initializeDatabaseWithRetry() {
+  const maxAttempts = 2;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      await initializeDatabase();
+      return;
+    } catch (error) {
+      const networkError = isNetworkDatabaseError(error);
+      const retryScheduled = networkError && isRetryableDatabaseError(error) && attempt < maxAttempts;
+      if (networkError) {
+        console.error('[pms-database-initialization-network-error]', JSON.stringify({
+          attempt,
+          maxAttempts,
+          retryScheduled,
+          initializationPhase: error.initializationPhase,
+          requestTimeoutMs: databaseRequestTimeoutMs,
+          endpoint: databaseEndpointForLogs(),
+          ...errorDetails(error)
+        }));
+      }
+      if (!retryScheduled) {
+        error.initializationAttempts = attempt;
+        throw error;
+      }
+      await new Promise(resolve => setTimeout(resolve, 250));
+    }
+  }
+}
+
+function ensureDbReady() {
+  if (!initPromise) {
+    const initialization = requestContext.run({ transaction: null }, initializeDatabaseWithRetry);
+    let trackedPromise;
+    trackedPromise = initialization.catch(error => {
+      if (initPromise === trackedPromise) initPromise = null;
+      console.error('[pms-database-initialization-failed]', {
+        initializationPhase: error.initializationPhase,
+        ...errorDetails(error)
+      });
+      throw error;
+    });
+    initPromise = trackedPromise;
+  }
+  return initPromise;
+}
 
 function makeId(prefix) { return `${prefix}_${crypto.randomUUID()}`; }
 function passwordDigest(password, salt) { return crypto.pbkdf2Sync(password, salt, 310000, 32, 'sha256').toString('hex'); }
@@ -2362,7 +2381,7 @@ async function handler(request, response) {
       return sendJson(response, 404, { error: 'Unable to determine API route.' });
     }
     stage = 'database initialization';
-    await dbReady;
+    await ensureDbReady();
     stage = 'request handling';
     return await routeApi(request, response, url);
   } catch (error) {
@@ -2386,7 +2405,7 @@ module.exports = handler;
 
 if (require.main === module) {
   const server = http.createServer(handler);
-  dbReady.then(() => {
+  ensureDbReady().then(() => {
     server.listen(port, host, async () => {
       console.log(`HOPR PMS listening on ${host}:${port}`);
       if (!await db.prepare("SELECT id FROM users WHERE role = 'admin' LIMIT 1").get()) {
