@@ -45,6 +45,33 @@ function apiPathFromSource(value) {
   return parseApiPath(parsed.searchParams.get('__pms_path'));
 }
 
+function apiPathFromReferer(value) {
+  const forwardedPath = apiPathFromSource(value);
+  if (forwardedPath) return forwardedPath;
+  if (typeof value !== 'string') return null;
+  try {
+    const parsed = new URL(value, routeOrigin);
+    return parseApiPath(`${parsed.pathname}${parsed.search}`);
+  } catch {
+    return null;
+  }
+}
+
+function fallbackPathForRequest(request, url) {
+  const pathname = normalizeApiPath(url.pathname);
+  if (pathname !== '/api/index') return null;
+  const query = request.query && typeof request.query === 'object' ? request.query : {};
+  const hasQuery = key => url.searchParams.has(key)
+    || (Object.prototype.hasOwnProperty.call(query, key) && query[key] !== undefined && query[key] !== null);
+  if (request.method === 'POST') return '/api/login';
+  if (request.method !== 'GET') return null;
+  if (hasQuery('view')) return '/api/workspace';
+  if (hasQuery('date') || hasQuery('mode')) return '/api/dashboard';
+  return /(?:^|;\s*)hopr_session=[^;]+/.test(request.headers?.cookie || '')
+    ? '/api/session'
+    : '/api/setup-status';
+}
+
 function pathFromRouteMatches(value) {
   const directPath = apiPathFromSource(value);
   if (directPath) return `${directPath.pathname}${directPath.search}`;
@@ -103,9 +130,17 @@ function resolveRequestPath(request, url = new URL(request.url || '/', `http://$
     apiPathFromSource(firstString(headers['x-matched-path'])),
     apiPathFromSource(firstString(headers['x-invoke-path'])),
     pathFromRouteMatches(firstString(headers['x-now-route-matches'])),
+    request.method === 'GET' ? apiPathFromReferer(firstString(headers.referer)) : null,
     url.pathname
   ];
-  return candidates.map(value => value instanceof URL ? value : parseApiPath(value)).find(Boolean) || null;
+  return candidates.map(value => value instanceof URL ? value : parseApiPath(value)).find(Boolean)
+    || (() => {
+      const fallbackPath = fallbackPathForRequest(request, url);
+      if (!fallbackPath) return null;
+      const fallbackUrl = new URL(fallbackPath, routeOrigin);
+      fallbackUrl.search = url.search;
+      return fallbackUrl;
+    })();
 }
 
 const handler = (request, response) => {
@@ -155,12 +190,27 @@ const handler = (request, response) => {
         matched: safePathSource(matchedPath),
         invoke: safePathSource(invokePath),
         vercelUrl: firstString(headers['x-vercel-deployment-url']) || null,
+        referer: safePathSource(apiPathFromReferer(firstString(headers.referer))?.pathname),
+        hasVercelForwardedFor: Boolean(headers['x-vercel-forwarded-for']),
         nowMatches: safeRoute(routeMatchPath) || (routeMatches ? '[present]' : null),
         allKeys: Object.keys(headers)
       },
       routeMatches: safeRoute(routeMatchPath) || (routeMatches ? '[present]' : null),
       resolvedRoute: targetUrl ? safeRoute(targetUrl.pathname) : safeRoute(url.pathname),
       resolvedPathname: targetUrl ? targetUrl.pathname : url.pathname
+    }));
+  }
+  if (!targetUrl && normalizeApiPath(url.pathname) === '/api/index') {
+    console.error('[pms-unresolved-api-route]', JSON.stringify({
+      method: request.method,
+      rawUrl: safeRequestUrl(rawUrl),
+      originalUrl: request.originalUrl ? safeRequestUrl(request.originalUrl) : null,
+      query: Object.fromEntries([...new Set([...url.searchParams.keys(), ...Object.keys(parsedQuery)])]
+        .map(key => [key, key === '__pms_path' ? safeRoute(queryPath) || '[invalid]' : '[redacted]'])),
+      matchedHeader: safePathSource(matchedPath),
+      invokeHeader: safePathSource(invokePath),
+      nowRouteMatches: safeRoute(routeMatchPath) || (routeMatches ? '[present]' : null),
+      resolvedPathname: url.pathname
     }));
   }
   return serverHandler(request, response);

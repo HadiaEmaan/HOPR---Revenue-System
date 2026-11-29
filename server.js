@@ -2147,18 +2147,18 @@ function serveStatic(request, response, url) {
   });
 }
 
+function normalizeApiPath(pathname) {
+  let normalized = pathname;
+  while (normalized.startsWith('/api/api/')) normalized = normalized.replace(/^\/api\/api\//, '/api/');
+  if (['/login', '/setup-status', '/session'].includes(normalized)) normalized = `/api${normalized}`;
+  if (['/api/login/', '/api/setup-status/', '/api/session/'].includes(normalized)) normalized = normalized.slice(0, -1);
+  return normalized;
+}
+
 function parseApiPathCandidate(value) {
   if (typeof value !== 'string' || !value.startsWith('/') || value.startsWith('//')) return null;
   const parsed = new URL(value, 'http://localhost');
-  while (parsed.pathname.startsWith('/api/api/')) {
-    parsed.pathname = parsed.pathname.replace(/^\/api\/api\//, '/api/');
-  }
-  if (['/login', '/setup-status', '/session'].includes(parsed.pathname)) {
-    parsed.pathname = `/api${parsed.pathname}`;
-  }
-  if (['/api/login/', '/api/setup-status/', '/api/session/'].includes(parsed.pathname)) {
-    parsed.pathname = parsed.pathname.slice(0, -1);
-  }
+  parsed.pathname = normalizeApiPath(parsed.pathname);
   if (parsed.origin !== 'http://localhost'
     || !parsed.pathname.startsWith('/api/')
     || parsed.pathname === '/api/index'
@@ -2196,6 +2196,18 @@ function apiPathFromSource(value) {
   return parseApiPathCandidate(parsed.searchParams.get('__pms_path'));
 }
 
+function apiPathFromReferer(value) {
+  const forwardedPath = apiPathFromSource(value);
+  if (forwardedPath) return forwardedPath;
+  if (typeof value !== 'string') return null;
+  try {
+    const parsed = new URL(value, 'http://localhost');
+    return parseApiPathCandidate(`${parsed.pathname}${parsed.search}`);
+  } catch {
+    return null;
+  }
+}
+
 function firstHeaderString(value) {
   if (Array.isArray(value)) return value.find(item => typeof item === 'string');
   return typeof value === 'string' ? value : undefined;
@@ -2221,6 +2233,20 @@ function apiPathFromRouteMatches(value) {
     if (parsed) return `${parsed.pathname}${parsed.search}`;
   }
   return null;
+}
+
+function fallbackPathForRequest(request, url) {
+  if (normalizeApiPath(url.pathname) !== '/api/index') return null;
+  const query = request.query && typeof request.query === 'object' ? request.query : {};
+  const hasQuery = key => url.searchParams.has(key)
+    || (Object.prototype.hasOwnProperty.call(query, key) && query[key] !== undefined && query[key] !== null);
+  if (request.method === 'POST') return '/api/login';
+  if (request.method !== 'GET') return null;
+  if (hasQuery('view')) return '/api/workspace';
+  if (hasQuery('date') || hasQuery('mode')) return '/api/dashboard';
+  return /(?:^|;\s*)hopr_session=[^;]+/.test(request.headers?.cookie || '')
+    ? '/api/session'
+    : '/api/setup-status';
 }
 
 function safeApiRequestUrl(value) {
@@ -2251,15 +2277,24 @@ async function handler(request, response) {
     const forwardedPath = url.searchParams.get('__pms_path')
       || (Array.isArray(queryPath) ? queryPath.find(item => typeof item === 'string') : queryPath);
     const headers = request.headers || {};
-    const targetPath = [
+    let targetPath = [
       forwardedPath,
       apiPathFromSource(request.originalUrl),
       apiPathFromSource(firstHeaderString(headers['x-vercel-matched-path'])),
       apiPathFromSource(firstHeaderString(headers['x-matched-path'])),
       apiPathFromSource(firstHeaderString(headers['x-invoke-path'])),
       apiPathFromRouteMatches(firstHeaderString(headers['x-now-route-matches'])),
+      request.method === 'GET' ? apiPathFromReferer(firstHeaderString(headers.referer)) : null,
       url.pathname
     ].map(value => value instanceof URL ? value : parseApiPathCandidate(value)).find(Boolean);
+    if (!targetPath) {
+      const fallbackPath = fallbackPathForRequest(request, url);
+      if (fallbackPath) {
+        const fallbackUrl = new URL(fallbackPath, 'http://localhost');
+        fallbackUrl.search = url.search;
+        targetPath = fallbackUrl;
+      }
+    }
     if (targetPath) {
       const searchParams = new URLSearchParams(url.search);
       searchParams.delete('__pms_path');
@@ -2296,6 +2331,8 @@ async function handler(request, response) {
           matched: safePathSource(firstHeaderString(headers['x-matched-path'])),
           invoke: safePathSource(firstHeaderString(headers['x-invoke-path'])),
           vercelUrl: firstHeaderString(headers['x-vercel-deployment-url']) || null,
+          referer: safePathSource(apiPathFromReferer(firstHeaderString(headers.referer))?.pathname),
+          hasVercelForwardedFor: Boolean(headers['x-vercel-forwarded-for']),
           nowMatches: safeRoute(apiPathFromRouteMatches(firstHeaderString(headers['x-now-route-matches'])))
             || (headers['x-now-route-matches'] ? '[present]' : null),
           allKeys: Object.keys(headers)
@@ -2308,6 +2345,20 @@ async function handler(request, response) {
       return serveStatic(request, response, url);
     }
     if (url.pathname === '/api/index') {
+      if (process.env.VERCEL) {
+        console.error('[pms-unresolved-api-route]', JSON.stringify({
+          method: request.method,
+          rawUrl: safeApiRequestUrl(rawUrl),
+          originalUrl: request.originalUrl ? safeApiRequestUrl(request.originalUrl) : null,
+          query: Object.fromEntries([...new Set([...rawQueryParams.keys(), ...Object.keys(requestQuery)])]
+            .map(key => [key, key === '__pms_path' ? safeRoute(String(forwardedPath)) || '[invalid]' : '[redacted]'])),
+          matchedHeader: safePathSource(firstHeaderString(headers['x-matched-path'])),
+          invokeHeader: safePathSource(firstHeaderString(headers['x-invoke-path'])),
+          nowRouteMatches: safeRoute(apiPathFromRouteMatches(firstHeaderString(headers['x-now-route-matches'])))
+            || (headers['x-now-route-matches'] ? '[present]' : null),
+          resolvedPathname: url.pathname
+        }));
+      }
       return sendJson(response, 404, { error: 'Unable to determine API route.' });
     }
     stage = 'database initialization';

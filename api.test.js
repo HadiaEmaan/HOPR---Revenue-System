@@ -55,7 +55,13 @@ test('API adapter resolves route paths when req.url is only /api/index', () => {
       { url: '/api/index?__pms_path=%2Fapi%2Fapi%2Fsetup-status', headers: {} },
       { url: '/api/index', headers: { 'x-matched-path': '/api/api/setup-status/' } },
       { url: '/api/index', originalUrl: '/login', headers: {} },
-      { url: '/api/index', headers: {} }
+      { url: '/api/index', method: 'GET', headers: { referer: 'https://hopr.example/api/setup-status' } },
+      { url: '/api/index', method: 'POST', headers: {} },
+      { url: '/api/index', method: 'POST', headers: { referer: 'https://hopr.example/api/users' } },
+      { url: '/api/index?view=Patients', method: 'GET', headers: {} },
+      { url: '/api/index?date=2026-11-29&mode=day', method: 'GET', headers: {} },
+      { url: '/api/index', method: 'GET', headers: { cookie: 'hopr_session=present' } },
+      { url: '/api/index', method: 'GET', headers: {} }
     ];
     const resolverScript = "const handler = require('./api'); const requests = JSON.parse(process.argv[1]); console.log(JSON.stringify(requests.map(request => handler.resolveRequestPath(request)?.pathname || null)));";
     const result = spawnSync(process.execPath, ['-e', resolverScript, JSON.stringify(requests)], {
@@ -75,7 +81,13 @@ test('API adapter resolves route paths when req.url is only /api/index', () => {
       '/api/setup-status',
       '/api/setup-status',
       '/api/login',
-      null
+      '/api/setup-status',
+      '/api/login',
+      '/api/login',
+      '/api/workspace',
+      '/api/dashboard',
+      '/api/session',
+      '/api/setup-status'
     ]);
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });
@@ -198,6 +210,27 @@ test('server handler reconstructs rewritten setup-status and login routes', asyn
     headers: { 'x-now-route-matches': '1=setup-status' }
   });
   assert.equal(routeMatchSetup.status, 200);
+  const fallbackSetupStatus = await fetch(`${baseUrl}/api/index`);
+  assert.equal(fallbackSetupStatus.status, 200);
+  assert.equal((await fallbackSetupStatus.json()).setupRequired, true);
+  const fallbackSession = await fetch(`${baseUrl}/api/index`, {
+    headers: { Cookie: 'hopr_session=invalid-token' }
+  });
+  assert.equal(fallbackSession.status, 401);
+  assert.equal((await fallbackSession.json()).error, 'Authentication required.');
+  const fallbackWorkspace = await fetch(`${baseUrl}/api/index?view=Patients`);
+  assert.equal(fallbackWorkspace.status, 401);
+  assert.equal((await fallbackWorkspace.json()).error, 'Authentication required.');
+  const fallbackDashboard = await fetch(`${baseUrl}/api/index?date=2026-11-29&mode=day`);
+  assert.equal(fallbackDashboard.status, 401);
+  assert.equal((await fallbackDashboard.json()).error, 'Authentication required.');
+  const fallbackLogin = await fetch(`${baseUrl}/api/index`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: 'missing@example.test', password: crypto.randomBytes(18).toString('base64url') })
+  });
+  assert.equal(fallbackLogin.status, 401);
+  assert.equal((await fallbackLogin.json()).error, 'Email or password is incorrect.');
   const normalizedSetupStatus = await fetch(`${baseUrl}/api/api/setup-status/`);
   assert.equal(normalizedSetupStatus.status, 200);
   assert.equal((await normalizedSetupStatus.json()).setupRequired, true);
@@ -208,15 +241,9 @@ test('server handler reconstructs rewritten setup-status and login routes', asyn
   });
   assert.equal(normalizedLogin.status, 401);
   assert.equal((await normalizedLogin.json()).error, 'Email or password is incorrect.');
-  for (const method of ['GET', 'POST']) {
-    const unresolvedRoute = await fetch(`${baseUrl}/api/index`, {
-      method,
-      headers: method === 'POST' ? { 'Content-Type': 'application/json' } : {},
-      body: method === 'POST' ? '{}' : undefined
-    });
+  const unresolvedRoute = await fetch(`${baseUrl}/api/index`, { method: 'DELETE' });
     assert.equal(unresolvedRoute.status, 404);
     assert.equal((await unresolvedRoute.json()).error, 'Unable to determine API route.');
-  }
   const loginResponse = await fetch(`${baseUrl}/api/index?__pms_path=%2Fapi%2Flogin`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
