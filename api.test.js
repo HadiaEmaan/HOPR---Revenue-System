@@ -51,6 +51,10 @@ test('API adapter resolves route paths when req.url is only /api/index', () => {
       { url: '/api/index', headers: { 'x-vercel-matched-path': '/api/index?__pms_path=%2Fapi%2Flogin' } },
       { url: '/api/index', headers: { 'x-now-route-matches': '1=setup-status' } },
       { url: '/api/index', query: { __pms_path: '/api/login' }, headers: {} },
+      { url: '/api/api/login', headers: {} },
+      { url: '/api/index?__pms_path=%2Fapi%2Fapi%2Fsetup-status', headers: {} },
+      { url: '/api/index', headers: { 'x-matched-path': '/api/api/setup-status/' } },
+      { url: '/api/index', originalUrl: '/login', headers: {} },
       { url: '/api/index', headers: {} }
     ];
     const resolverScript = "const handler = require('./api'); const requests = JSON.parse(process.argv[1]); console.log(JSON.stringify(requests.map(request => handler.resolveRequestPath(request)?.pathname || null)));";
@@ -65,6 +69,10 @@ test('API adapter resolves route paths when req.url is only /api/index', () => {
       '/api/login',
       '/api/setup-status',
       '/api/login',
+      '/api/setup-status',
+      '/api/login',
+      '/api/login',
+      '/api/setup-status',
       '/api/setup-status',
       '/api/login',
       null
@@ -190,6 +198,16 @@ test('server handler reconstructs rewritten setup-status and login routes', asyn
     headers: { 'x-now-route-matches': '1=setup-status' }
   });
   assert.equal(routeMatchSetup.status, 200);
+  const normalizedSetupStatus = await fetch(`${baseUrl}/api/api/setup-status/`);
+  assert.equal(normalizedSetupStatus.status, 200);
+  assert.equal((await normalizedSetupStatus.json()).setupRequired, true);
+  const normalizedLogin = await fetch(`${baseUrl}/api/api/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: 'missing@example.test', password: crypto.randomBytes(18).toString('base64url') })
+  });
+  assert.equal(normalizedLogin.status, 401);
+  assert.equal((await normalizedLogin.json()).error, 'Email or password is incorrect.');
   for (const method of ['GET', 'POST']) {
     const unresolvedRoute = await fetch(`${baseUrl}/api/index`, {
       method,

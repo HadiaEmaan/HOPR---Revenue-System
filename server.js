@@ -2150,6 +2150,15 @@ function serveStatic(request, response, url) {
 function parseApiPathCandidate(value) {
   if (typeof value !== 'string' || !value.startsWith('/') || value.startsWith('//')) return null;
   const parsed = new URL(value, 'http://localhost');
+  while (parsed.pathname.startsWith('/api/api/')) {
+    parsed.pathname = parsed.pathname.replace(/^\/api\/api\//, '/api/');
+  }
+  if (['/login', '/setup-status', '/session'].includes(parsed.pathname)) {
+    parsed.pathname = `/api${parsed.pathname}`;
+  }
+  if (['/api/login/', '/api/setup-status/', '/api/session/'].includes(parsed.pathname)) {
+    parsed.pathname = parsed.pathname.slice(0, -1);
+  }
   if (parsed.origin !== 'http://localhost'
     || !parsed.pathname.startsWith('/api/')
     || parsed.pathname === '/api/index'
@@ -2280,7 +2289,7 @@ async function handler(request, response) {
       console.log('[pms-debug-path]', JSON.stringify({
         layer: 'server-handler',
         method: request.method,
-        url: safeApiRequestUrl(rawUrl),
+        rawUrl: safeApiRequestUrl(rawUrl),
         originalUrl: request.originalUrl ? safeApiRequestUrl(request.originalUrl) : null,
         query: safeQuery,
         headers: {

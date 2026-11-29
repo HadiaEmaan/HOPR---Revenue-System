@@ -8,9 +8,20 @@ function firstString(value) {
   return typeof value === 'string' ? value : undefined;
 }
 
+function normalizeApiPath(pathname) {
+  let normalized = pathname;
+  while (normalized.startsWith('/api/api/')) normalized = normalized.replace(/^\/api\/api\//, '/api/');
+  if (['/login', '/setup-status', '/session'].includes(normalized)) normalized = `/api${normalized}`;
+  if (['/api/login/', '/api/setup-status/', '/api/session/'].includes(normalized)) {
+    normalized = normalized.slice(0, -1);
+  }
+  return normalized;
+}
+
 function parseApiPath(value) {
   if (typeof value !== 'string' || !value.startsWith('/') || value.startsWith('//')) return null;
   const parsed = new URL(value, routeOrigin);
+  parsed.pathname = normalizeApiPath(parsed.pathname);
   if (parsed.origin !== routeOrigin
     || !parsed.pathname.startsWith('/api/')
     || parsed.pathname === '/api/index'
@@ -137,7 +148,7 @@ const handler = (request, response) => {
     console.log('[pms-debug-path]', JSON.stringify({
       layer: 'vercel-adapter',
       method: request.method,
-      url: safeRequestUrl(rawUrl),
+      rawUrl: safeRequestUrl(rawUrl),
       originalUrl: request.originalUrl ? safeRequestUrl(request.originalUrl) : null,
       query: safeQuery,
       headers: {
