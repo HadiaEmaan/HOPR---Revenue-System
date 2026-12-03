@@ -687,7 +687,7 @@ test('server enforces sessions, roles, doctor scope and audit masking', async t 
   assert.equal(indexPage.status, 200);
   assert.equal(indexPage.headers.get('cache-control'), 'no-cache');
   const indexPageSource = await indexPage.text();
-  assert.match(indexPageSource, /secure-app\.js\?v=appointment-who-20261203a/, 'appointment-only Who controls should load as a fresh client bundle');
+  assert.match(indexPageSource, /secure-app\.js\?v=patient-payment-20261203a/, 'patient payment details should load as a fresh client bundle');
   assert.match(indexPageSource, /id="appointmentIdField" hidden>Appointment ID<input name="appointmentIdPreview" readonly placeholder="Generated after saving"/, 'appointment IDs should stay automatically generated');
   assert.match(indexPageSource, /id="patientTypeField" hidden>Who<input name="patientType" maxlength="80"[^>]*placeholder="Imam father, Guest, Staff, etc\."/);
   const assessmentUiSource = await assessmentUi.text();
@@ -769,6 +769,14 @@ test('server enforces sessions, roles, doctor scope and audit masking', async t 
   const savedInvoice = await request(`/api/appointments/${firstAppointmentId}/invoice`, { cookie: adminCookie });
   assert.equal(savedInvoice.body.invoice.subtotalPaisa, 250000);
   assert.equal(savedInvoice.body.appointment.patientName, 'Private Person One');
+  const firstPatientInvoiceSummary = (await request('/api/workspace?view=Patients', { cookie: manager.cookie })).body.rows
+    .find(row => row.id === firstPatientId);
+  assert.equal(firstPatientInvoiceSummary.hrStatus, 'Clear', 'paid check-in should automatically clear the patient HR status');
+  assert.equal(firstPatientInvoiceSummary.time, '10:30');
+  assert.equal(firstPatientInvoiceSummary.paymentStatus, 'Paid');
+  assert.equal(firstPatientInvoiceSummary.amountPaidPaisa, 250000);
+  assert.equal(firstPatientInvoiceSummary.invoiceSubtotalPaisa, 250000);
+  assert.equal(firstPatientInvoiceSummary.invoiceBalancePaisa, 0);
   assert.equal((await request(`/api/appointments/${firstAppointmentId}/invoice`, {
     method: 'PUT', cookie: manager.cookie,
     body: JSON.stringify({ invoiceDate: clinicToday, lineItems: [{ description: 'Too small', quantity: 1, unitPricePaisa: 20000 }] })
@@ -1007,7 +1015,7 @@ test('server enforces sessions, roles, doctor scope and audit masking', async t 
   assert.equal(managerPatient.sessionsPrescribed, 12);
   assert.equal(managerPatient.notes, '');
   assert.equal(managerPatient.additionalNotes, '');
-  assert.equal(managerPatient.hrStatus, 'Not available');
+  assert.equal(managerPatient.hrStatus, 'Clear', 'paid appointments automatically clear the patient HR status');
   assert.equal((await request(`/api/patients/${firstPatientId}/hr-details`, {
     method: 'PATCH', cookie: gymkhana.cookie, body: JSON.stringify({ notes: 'Paid' })
   })).response.status, 403, 'only managers and admins can edit HR patient notes');
@@ -1147,9 +1155,14 @@ test('server enforces sessions, roles, doctor scope and audit masking', async t 
   assert.ok(adminAssignedPatients.every(row => row.membershipId === 'GYM-GUEST-77'));
   assert.notEqual(adminAssignedPatients[0].appointmentNumber, adminAssignedPatients[1].appointmentNumber);
   assert.equal((await request('/api/workspace?view=Membership%20requests', { cookie: adminCookie })).body.rows.some(row => row.id === appointmentOnly.body.patientId), false);
+  assert.equal((await request(`/api/patients/${firstPatientId}/hr-details`, {
+    method: 'PATCH', cookie: adminCookie, body: JSON.stringify({ status: 'Pending' })
+  })).response.status, 200);
   const correctedPayment = await request(`/api/appointments/${firstAppointmentId}/payment`, { method: 'PATCH', cookie: adminCookie, body: JSON.stringify({ paymentMode: 'POS', paymentStatus: 'Paid', amountPaisa: 12000, clubSharePaisa: 7000 }) });
   assert.equal(correctedPayment.response.status, 200);
   assert.equal(correctedPayment.body.clubSharePaisa, 7000);
+  assert.equal((await request('/api/workspace?view=Patients', { cookie: adminCookie })).body.rows.find(row => row.id === firstPatientId).hrStatus, 'Clear',
+    'changing a visit payment to Paid should clear the patient status');
   assert.equal((await request(`/api/appointments/${firstAppointmentId}/payment`, { method: 'PATCH', cookie: manager.cookie, body: JSON.stringify({ clubSharePaisa: 100 }) })).response.status, 403);
   const updatedAdminAppointment = (await request('/api/workspace?view=Appointments', { cookie: adminCookie })).body.rows.find(row => row.id === firstAppointmentId);
   assert.equal(updatedAdminAppointment.paymentMode, 'POS');
@@ -1353,6 +1366,11 @@ test('server enforces sessions, roles, doctor scope and audit masking', async t 
   const patientRowsBeforeDelete = await request('/api/workspace?view=Patients', { cookie: adminCookie });
   const patientRowBeforeDelete = patientRowsBeforeDelete.body.rows.find(row => row.id === retainedAppointment.body.patientId);
   assert.equal(patientRowBeforeDelete.appointmentNumber, selectedAppointment.body.appointmentNumber);
+  assert.equal(patientRowBeforeDelete.time, '14:45', 'Patients should show the most recent appointment time');
+  assert.equal(patientRowBeforeDelete.paymentStatus, 'Paid');
+  assert.equal(patientRowBeforeDelete.amountPaidPaisa, 10000);
+  assert.equal(patientRowBeforeDelete.invoiceSubtotalPaisa, 10000);
+  assert.equal(patientRowBeforeDelete.invoiceBalancePaisa, 0);
   assert.deepEqual(JSON.parse(patientRowBeforeDelete.appointmentOptionsJson).map(appointment => appointment.number), [
     selectedAppointment.body.appointmentNumber,
     retainedAppointment.body.appointmentNumber

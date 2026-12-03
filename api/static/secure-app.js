@@ -261,7 +261,7 @@ function workspaceColumns(view) {
     'My appointments': [['appointmentNumber', 'Appointment ID'], ['date', 'Date'], ['time', 'Time'], ['name', 'Patient'], ['membershipId', 'Membership ID'], ['condition', 'Condition'], ['visit', 'Visit'], ['status', 'Status']],
     'New patients': [['appointmentNumber', 'Appointment ID'], ['date', 'Date'], ['time', 'Time'], ['name', 'Patient'], ['membershipId', 'Membership ID'], ['condition', 'Condition'], ['visit', 'Visit'], ['status', 'Status'], ['assessmentStatus', 'History status']],
     'Live queue': [['time', 'Time'], ['name', 'Patient'], ['doctor', 'Doctor'], ['status', 'Status']],
-    'Patients': [['name', 'Patient'], ['membershipId', 'Membership / Admin ID'], ['appointmentNumber', 'Appointment ID'], ['patientStatus', 'Appointment status'], ['attendanceStatus', 'Attendance'], ['notes', 'Notes'], ['additionalNotes', 'Additional notes'], ['hrStatus', 'Status'], ['sessionsPrescribed', 'Sessions prescribed'], ['phone', 'Phone'], ['age', 'Age'], ['condition', 'Condition'], ['lastVisit', 'Last visit']],
+    'Patients': [['name', 'Patient'], ['membershipId', 'Membership / Admin ID'], ['appointmentNumber', 'Appointment ID'], ['time', 'Time'], ['paymentSummary', 'Payment'], ['patientStatus', 'Appointment status'], ['attendanceStatus', 'Attendance'], ['notes', 'Notes'], ['additionalNotes', 'Additional notes'], ['hrStatus', 'Status'], ['sessionsPrescribed', 'Sessions prescribed'], ['phone', 'Phone'], ['age', 'Age'], ['condition', 'Condition'], ['lastVisit', 'Last visit']],
     'Membership requests': [['name', 'Patient'], ['phone', 'Phone'], ['age', 'Age'], ['appointmentNumber', 'Appointment ID'], ['lastVisit', 'Last visit'], ['visitCount', 'Visits']],
     'My patients': [['name', 'Patient'], ['membershipId', 'Membership ID'], ['age', 'Age'], ['phone', 'Phone'], ['condition', 'Condition'], ['lastVisit', 'Last visit']],
     'Staff & shifts': [['name', 'Name'], ['email', 'Email'], ['role', 'Role'], ['active', 'Account'], ['joined', 'Added']],
@@ -327,7 +327,7 @@ function renderRowAction(view, row) {
 
 function renderWorkspaceTable(view, rows, tableId = 'workspaceTable') {
   const footfallDetail = view === 'Footfall detail' && currentUser.role === 'gymkhana';
-  const columns = workspaceColumns(view).filter(([key]) => !(view === 'Compliance' && currentUser.role === 'gymkhana' && key === 'notes') && !(view === 'My patients' && currentUser.role === 'doctor' && key === 'phone') && !(key === 'patientStatus' && !['admin', 'manager'].includes(currentUser.role)) && !(key === 'attendanceStatus' && !['admin', 'manager'].includes(currentUser.role)) && !(view === 'Patients' && ['notes', 'additionalNotes', 'hrStatus'].includes(key) && !['admin', 'manager'].includes(currentUser.role)) && !(key === 'membershipId' && !['admin', 'manager', 'doctor'].includes(currentUser.role) && !footfallDetail) && !(key === 'phone' && !['admin', 'manager'].includes(currentUser.role) && !footfallDetail) && !(key === 'sessionNumber' && !['admin', 'manager', 'doctor'].includes(currentUser.role) && !footfallDetail) && !(key === 'sessionsPrescribed' && !['admin', 'manager'].includes(currentUser.role) && !footfallDetail) && !(['paymentMode', 'amountPaisa', 'paymentStatus', 'clubSharePaisa'].includes(key) && !['admin', 'manager'].includes(currentUser.role) && !footfallDetail));
+  const columns = workspaceColumns(view).filter(([key]) => !(view === 'Compliance' && currentUser.role === 'gymkhana' && key === 'notes') && !(view === 'My patients' && currentUser.role === 'doctor' && key === 'phone') && !(key === 'patientStatus' && !['admin', 'manager'].includes(currentUser.role)) && !(key === 'attendanceStatus' && !['admin', 'manager'].includes(currentUser.role)) && !(view === 'Patients' && ['notes', 'additionalNotes', 'hrStatus', 'time', 'paymentSummary'].includes(key) && !['admin', 'manager'].includes(currentUser.role)) && !(key === 'membershipId' && !['admin', 'manager', 'doctor'].includes(currentUser.role) && !footfallDetail) && !(key === 'phone' && !['admin', 'manager'].includes(currentUser.role) && !footfallDetail) && !(key === 'sessionNumber' && !['admin', 'manager', 'doctor'].includes(currentUser.role) && !footfallDetail) && !(key === 'sessionsPrescribed' && !['admin', 'manager'].includes(currentUser.role) && !footfallDetail) && !(['paymentMode', 'amountPaisa', 'paymentStatus', 'clubSharePaisa'].includes(key) && !['admin', 'manager'].includes(currentUser.role) && !footfallDetail));
   if (!rows.length) return '<div class="empty-state">No records found.</div>';
   const canManageAppointments = ['Appointments', 'Live queue'].includes(view) && ['admin', 'manager'].includes(currentUser.role);
   const canManagePayments = view === 'Receipts' && ['admin', 'manager'].includes(currentUser.role);
@@ -361,6 +361,12 @@ function renderWorkspaceCell(view, row, key) {
   if (key === 'attendanceStatus' && ['admin', 'manager'].includes(currentUser.role)) return renderAttendanceControl(row, view);
   if (key === 'membershipId' && ['Appointments', 'Patients'].includes(view) && row.patientType && !row.hasMembershipId) {
     return `<span class="patient-membership-id">${text(formatCell(key, row[key]))}<small>Who: ${text(row.patientType)}</small></span>`;
+  }
+  if (view === 'Patients' && key === 'paymentSummary' && ['admin', 'manager'].includes(currentUser.role)) {
+    if (row.invoiceSubtotalPaisa === null || row.invoiceSubtotalPaisa === undefined) {
+      return `<span class="patient-invoice-summary">No invoice${row.paymentStatus ? `<small>${text(row.paymentStatus)}</small>` : ''}</span>`;
+    }
+    return `<span class="patient-invoice-summary">Total: Rs ${invoiceAmount(row.invoiceSubtotalPaisa)}<small>Paid: Rs ${invoiceAmount(row.amountPaidPaisa)}</small><small>Balance: Rs ${invoiceAmount(row.invoiceBalancePaisa)} · ${text(row.paymentStatus || 'Unpaid')}</small></span>`;
   }
   if (view === 'Patients' && ['notes', 'additionalNotes'].includes(key) && ['admin', 'manager'].includes(currentUser.role)) {
     const additional = key === 'additionalNotes';

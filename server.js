@@ -183,7 +183,7 @@ const db = {
   }
 };
 
-const schemaVersion = 4;
+const schemaVersion = 5;
 
 async function initializeSchema() {
 if (!tursoDatabaseUrl && !process.env.VERCEL) fs.mkdirSync(path.dirname(dbPath), { recursive: true });
@@ -443,6 +443,13 @@ if (!paymentTableDefinition.includes("'POS'")) {
     throw error;
   }
 }
+await db.exec(`WITH latest_payments AS (
+  SELECT a.patient_id AS patientId, pay.payment_status AS paymentStatus,
+    ROW_NUMBER() OVER (PARTITION BY a.patient_id ORDER BY a.appointment_date DESC, a.appointment_time DESC, a.created_at DESC, a.id DESC) AS position
+  FROM appointments a JOIN payments pay ON pay.appointment_id = a.id
+)
+UPDATE patients SET hr_status = 'Clear'
+WHERE id IN (SELECT patientId FROM latest_payments WHERE position = 1 AND paymentStatus = 'Paid')`);
 await db.prepare('INSERT OR IGNORE INTO appointment_references (appointment_id) SELECT id FROM appointments ORDER BY created_at, id').run();
 await db.exec(`CREATE TABLE IF NOT EXISTS pms_schema_version (version INTEGER NOT NULL);
   DELETE FROM pms_schema_version;
@@ -1052,7 +1059,17 @@ async function getWorkspace(user, view, requestedMonth = '', requestedDate = '')
   }
   if (view === 'Patients' || view === 'My patients') {
     const patientRoleFilter = user.role === 'doctor' ? `WHERE EXISTS (SELECT 1 FROM appointments a WHERE a.patient_id = p.id AND a.doctor_id = ?)` : '';
-    const rows = await db.prepare(`SELECT p.id, p.name, p.age, ${['admin', 'manager', 'doctor'].includes(user.role) ? 'p.condition' : "''"} AS condition,
+    const latestAppointmentScope = user.role === 'doctor' ? 'WHERE a.doctor_id = ?' : '';
+    const hasPatientBillingAccess = ['admin', 'manager'].includes(user.role);
+    const rows = await db.prepare(`WITH latest_patient_appointments AS (
+        SELECT a.id, a.patient_id AS patientId, ar.appointment_number AS appointmentNumber,
+          a.appointment_date AS appointmentDate, a.appointment_time AS appointmentTime,
+          a.attendance_status AS attendanceStatus,
+          ROW_NUMBER() OVER (PARTITION BY a.patient_id ORDER BY a.appointment_date DESC, a.appointment_time DESC, a.created_at DESC, a.id DESC) AS position
+        FROM appointments a JOIN appointment_references ar ON ar.appointment_id = a.id
+        ${latestAppointmentScope}
+      )
+      SELECT p.id, p.name, p.age, ${['admin', 'manager', 'doctor'].includes(user.role) ? 'p.condition' : "''"} AS condition,
       ${['admin', 'manager', 'doctor'].includes(user.role) ? 'p.membership_id' : "''"} AS membershipId,
       ${['admin', 'manager'].includes(user.role) ? 'p.notes' : "''"} AS notes,
       ${['admin', 'manager'].includes(user.role) ? 'p.additional_notes' : "''"} AS additionalNotes,
@@ -1062,19 +1079,25 @@ async function getWorkspace(user, view, requestedMonth = '', requestedDate = '')
       ${['admin', 'manager'].includes(user.role) ? 'p.phone' : "''"} AS phone,
       ${['admin', 'manager'].includes(user.role) ? 'p.sessions_prescribed' : 'NULL'} AS sessionsPrescribed,
       ${['admin', 'manager'].includes(user.role) ? 'p.sessions_reception_updated' : 'NULL'} AS sessionsReceptionUpdated,
-      (SELECT ar.appointment_number FROM appointments a JOIN appointment_references ar ON ar.appointment_id = a.id
-        WHERE a.patient_id = p.id${user.role === 'doctor' ? ' AND a.doctor_id = ?' : ''}
-        ORDER BY a.appointment_date DESC, a.appointment_time DESC LIMIT 1) AS appointmentNumber,
-      ${['admin', 'manager'].includes(user.role) ? `(SELECT a.attendance_status FROM appointments a
-        WHERE a.patient_id = p.id ORDER BY a.appointment_date DESC, a.appointment_time DESC LIMIT 1)` : 'NULL'} AS attendanceStatus,
+      latest.appointmentNumber AS appointmentNumber,
+      ${hasPatientBillingAccess ? 'latest.appointmentTime' : "''"} AS time,
+      ${hasPatientBillingAccess ? 'latest.attendanceStatus' : 'NULL'} AS attendanceStatus,
+      ${hasPatientBillingAccess ? 'payment.payment_status' : "''"} AS paymentStatus,
+      ${hasPatientBillingAccess ? "CASE WHEN payment.payment_status = 'Paid' THEN payment.amount_paisa ELSE 0 END" : 'NULL'} AS amountPaidPaisa,
+      ${hasPatientBillingAccess ? 'invoice.subtotal_paisa' : 'NULL'} AS invoiceSubtotalPaisa,
+      ${hasPatientBillingAccess ? "CASE WHEN invoice.subtotal_paisa IS NULL THEN NULL ELSE invoice.subtotal_paisa - CASE WHEN payment.payment_status = 'Paid' THEN payment.amount_paisa ELSE 0 END END" : 'NULL'} AS invoiceBalancePaisa,
       ${['admin', 'manager'].includes(user.role) ? `(SELECT json_group_array(json_object('id', appointmentId, 'number', appointmentNumber, 'date', appointmentDate, 'time', appointmentTime, 'status', status, 'attendanceStatus', attendanceStatus))
         FROM (SELECT a.id AS appointmentId, ar.appointment_number AS appointmentNumber,
             a.appointment_date AS appointmentDate, a.appointment_time AS appointmentTime, a.status, a.attendance_status AS attendanceStatus
           FROM appointments a JOIN appointment_references ar ON ar.appointment_id = a.id
           WHERE a.patient_id = p.id ORDER BY a.appointment_date DESC, a.appointment_time DESC))` : "'[]'"} AS appointmentOptionsJson,
-      (SELECT MAX(a.appointment_date) FROM appointments a WHERE a.patient_id = p.id${user.role === 'doctor' ? ' AND a.doctor_id = ?' : ''}) AS lastVisit
-      FROM patients p ${patientRoleFilter} ORDER BY p.created_at DESC LIMIT 300`)
-      .all(...(user.role === 'doctor' ? [user.id, user.id, user.id] : []));
+      latest.appointmentDate AS lastVisit
+      FROM patients p
+      LEFT JOIN latest_patient_appointments latest ON latest.patientId = p.id AND latest.position = 1
+      LEFT JOIN payments payment ON payment.appointment_id = latest.id
+      LEFT JOIN invoices invoice ON invoice.appointment_id = latest.id
+      ${patientRoleFilter} ORDER BY p.created_at DESC LIMIT 300`)
+      .all(...(user.role === 'doctor' ? [user.id, user.id] : []));
     return { view, rows };
   }
   if (view === 'Membership requests') {
@@ -1569,6 +1592,9 @@ async function routeApi(request, response, url) {
       appointmentNumber = (await db.prepare('INSERT INTO appointment_references (appointment_id) VALUES (?)').run(appointmentId)).lastInsertRowid;
       await db.prepare('INSERT INTO payments (id, appointment_id, amount_paisa, payment_mode, payment_status, recorded_by) VALUES (?, ?, ?, ?, ?, ?)')
         .run(paymentId, appointmentId, amountPaisa, paymentMode, paymentStatus, user.id);
+      if (paymentStatus === 'Paid') {
+        await db.prepare("UPDATE patients SET hr_status = 'Clear' WHERE id = ?").run(patientId);
+      }
       await audit(user.id, 'checkin_created', 'appointment', appointmentId);
       await db.exec('COMMIT');
     } catch (error) {
@@ -1762,36 +1788,48 @@ async function routeApi(request, response, url) {
     if (invoice && nextAdvancePaisa > invoice.subtotalPaisa) {
       return sendJson(response, 409, { error: 'The collected payment cannot exceed the saved invoice subtotal. Update the invoice first.' });
     }
-    const result = user.role === 'manager' && amountPaisa !== null
-      ? await db.prepare(`UPDATE payments SET
-          payment_status = COALESCE(NULLIF(?, ''), payment_status),
-          amount_paisa = ?, amount_manager_updated = 1
-          WHERE appointment_id = ? AND amount_manager_updated = 0`).run(paymentStatus || '', amountPaisa, paymentMatch[1])
-      : await db.prepare(`UPDATE payments SET
-          payment_mode = COALESCE(NULLIF(?, ''), payment_mode),
-          payment_status = COALESCE(NULLIF(?, ''), payment_status),
-          amount_paisa = COALESCE(?, amount_paisa),
-          club_share_paisa = COALESCE(?, club_share_paisa)
-          WHERE appointment_id = ?`).run(paymentMode || '', paymentStatus || '', amountPaisa, clubSharePaisa, paymentMatch[1]);
-    if (!result.changes) {
-      if (user.role === 'manager' && amountPaisa !== null) {
-        const payment = await db.prepare('SELECT amount_manager_updated AS amountManagerUpdated FROM payments WHERE appointment_id = ?').get(paymentMatch[1]);
-        if (payment?.amountManagerUpdated) return sendJson(response, 409, { error: 'Clinic managers can edit the payment amount only once. Ask Head / Admin to correct it.' });
+    await db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = user.role === 'manager' && amountPaisa !== null
+        ? await db.prepare(`UPDATE payments SET
+            payment_status = COALESCE(NULLIF(?, ''), payment_status),
+            amount_paisa = ?, amount_manager_updated = 1
+            WHERE appointment_id = ? AND amount_manager_updated = 0`).run(paymentStatus || '', amountPaisa, paymentMatch[1])
+        : await db.prepare(`UPDATE payments SET
+            payment_mode = COALESCE(NULLIF(?, ''), payment_mode),
+            payment_status = COALESCE(NULLIF(?, ''), payment_status),
+            amount_paisa = COALESCE(?, amount_paisa),
+            club_share_paisa = COALESCE(?, club_share_paisa)
+            WHERE appointment_id = ?`).run(paymentMode || '', paymentStatus || '', amountPaisa, clubSharePaisa, paymentMatch[1]);
+      if (!result.changes) {
+        await db.exec('ROLLBACK');
+        if (user.role === 'manager' && amountPaisa !== null) {
+          const payment = await db.prepare('SELECT amount_manager_updated AS amountManagerUpdated FROM payments WHERE appointment_id = ?').get(paymentMatch[1]);
+          if (payment?.amountManagerUpdated) return sendJson(response, 409, { error: 'Clinic managers can edit the payment amount only once. Ask Head / Admin to correct it.' });
+        }
+        return sendJson(response, 404, { error: 'Payment record not found.' });
       }
-      return sendJson(response, 404, { error: 'Payment record not found.' });
+      if (nextPaymentStatus === 'Paid') {
+        await db.prepare(`UPDATE patients SET hr_status = 'Clear'
+          WHERE id = (SELECT patient_id FROM appointments WHERE id = ?)`).run(paymentMatch[1]);
+      }
+      const paymentAfter = await db.prepare(`SELECT amount_paisa AS amountPaisa, payment_mode AS paymentMode,
+        payment_status AS paymentStatus, club_share_paisa AS clubSharePaisa
+        FROM payments WHERE appointment_id = ? LIMIT 1`).get(paymentMatch[1]);
+      const auditAction = user.role === 'manager' && amountPaisa !== null
+        ? 'manager_payment_amount_updated'
+        : body.clubSharePaisa !== undefined && Object.keys(body).length === 1
+          ? 'club_share_updated'
+          : 'payment_updated';
+      await audit(user.id, auditAction, 'appointment', paymentMatch[1], {
+        before: paymentBefore,
+        after: paymentAfter
+      });
+      await db.exec('COMMIT');
+    } catch (error) {
+      if (db.isTransaction) await db.exec('ROLLBACK');
+      throw error;
     }
-    const paymentAfter = await db.prepare(`SELECT amount_paisa AS amountPaisa, payment_mode AS paymentMode,
-      payment_status AS paymentStatus, club_share_paisa AS clubSharePaisa
-      FROM payments WHERE appointment_id = ? LIMIT 1`).get(paymentMatch[1]);
-    const auditAction = user.role === 'manager' && amountPaisa !== null
-      ? 'manager_payment_amount_updated'
-      : body.clubSharePaisa !== undefined && Object.keys(body).length === 1
-        ? 'club_share_updated'
-        : 'payment_updated';
-    await audit(user.id, auditAction, 'appointment', paymentMatch[1], {
-      before: paymentBefore,
-      after: paymentAfter
-    });
     return sendJson(response, 200, { ok: true, amountPaisa: amountPaisa ?? undefined, amountManagerUpdated: amountPaisa !== null && user.role === 'manager', clubSharePaisa: clubSharePaisa ?? undefined });
   }
 
