@@ -686,7 +686,7 @@ test('server enforces sessions, roles, doctor scope and audit masking', async t 
   const indexPage = await fetch(`${baseUrl}/`);
   assert.equal(indexPage.status, 200);
   assert.equal(indexPage.headers.get('cache-control'), 'no-cache');
-  assert.match(await indexPage.text(), /secure-app\.js\?v=attendance-colors-20261203a/, 'attendance controls should load as a fresh client bundle');
+  assert.match(await indexPage.text(), /secure-app\.js\?v=patient-id-type-20261203a/, 'appointment-only patient type controls should load as a fresh client bundle');
   const assessmentUiSource = await assessmentUi.text();
   assert.match(assessmentUiSource, /function profileNameFor\(user\)[\s\S]*if \(user\.role !== 'doctor'\) return user\.name;[\s\S]*return name \? `Dr\. \$\{name\}` : 'Doctor';/, 'doctor dashboard profiles should show the doctor title with the name');
   assert.match(assessmentUiSource, /'#profileName'\)\.textContent = profileNameFor\(user\)/, 'the authenticated profile should render the doctor display name');
@@ -698,7 +698,12 @@ test('server enforces sessions, roles, doctor scope and audit masking', async t 
   assert.match(assessmentUiSource, /const invoiceColumn = \['Appointments', 'Receipts'\]/, 'clinic manager invoice records should include an invoice action');
   assert.match(assessmentUiSource, /\['patientStatus', 'Appointment status'\]/, 'the Patients table should place appointment status beside its appointment ID');
   assert.match(assessmentUiSource, /\['attendanceStatus', 'Attendance'\]/, 'Appointments and Patients tables should include attendance controls');
+  assert.match(assessmentUiSource, /\['notes', 'Notes'\].*\['additionalNotes', 'Additional notes'\].*\['hrStatus', 'Status'\]/, 'the Patients table should include HR notes and status columns');
+  assert.match(assessmentUiSource, /\['patientType', 'Patient type'\]/, 'the Patients table should include the patient type field');
+  assert.match(assessmentUiSource, /if \(row\.hasMembershipId\) return ''/, 'the patient type field should be hidden when a membership ID exists');
+  assert.match(assessmentUiSource, /placeholder="Staff, Guest, etc\."/);
   assert.match(assessmentUiSource, /data-action="update-attendance"/, 'attendance controls should save attendance for an appointment');
+  assert.match(assessmentUiSource, /data-action="update-patient-hr-details"/, 'HR patient notes and status should save when changed');
   assert.match(assessmentUiSource, /key === 'patientStatus' && !\['admin', 'manager'\]\.includes\(currentUser\.role\)/, 'only admins and clinic managers should see the Patients status column');
   assert.match(assessmentUiSource, /data-action="update-patient-status"/, 'the Patients page should allow appointment status changes');
   assert.match(assessmentUiSource, /async function updatePatientAppointmentStatus/, 'patient status changes should save immediately');
@@ -994,7 +999,36 @@ test('server enforces sessions, roles, doctor scope and audit masking', async t 
   assert.equal(managerPatient.membershipId, 'GYM-1001');
   assert.equal(managerPatient.phone, '03000000001');
   assert.equal(managerPatient.condition, 'Sensitive diagnosis');
+  assert.equal(managerPatient.hasMembershipId, 1);
+  assert.equal(managerPatient.patientType, '');
   assert.equal(managerPatient.sessionsPrescribed, 12);
+  assert.equal(managerPatient.notes, '');
+  assert.equal(managerPatient.additionalNotes, '');
+  assert.equal(managerPatient.hrStatus, 'Not available');
+  assert.equal((await request(`/api/patients/${firstPatientId}/hr-details`, {
+    method: 'PATCH', cookie: gymkhana.cookie, body: JSON.stringify({ notes: 'Paid' })
+  })).response.status, 403, 'only managers and admins can edit HR patient notes');
+  assert.equal((await request(`/api/patients/${firstPatientId}/hr-details`, {
+    method: 'PATCH', cookie: manager.cookie, body: JSON.stringify({ status: 'Unknown' })
+  })).response.status, 400, 'HR status must be one of the supported options');
+  assert.equal((await request(`/api/patients/${firstPatientId}/hr-details`, {
+    method: 'PATCH', cookie: manager.cookie, body: JSON.stringify({ notes: 'n'.repeat(1001) })
+  })).response.status, 400, 'notes longer than the supported limit are rejected');
+  const savedPatientNotes = await request(`/api/patients/${firstPatientId}/hr-details`, {
+    method: 'PATCH', cookie: manager.cookie,
+    body: JSON.stringify({ notes: 'Paid, pending follow-up', additionalNotes: 'Call after 5 PM', status: 'Pending' })
+  });
+  assert.equal(savedPatientNotes.response.status, 200);
+  const patientWithNotes = (await request('/api/workspace?view=Patients', { cookie: manager.cookie })).body.rows
+    .find(row => row.id === firstPatientId);
+  assert.equal(patientWithNotes.notes, 'Paid, pending follow-up');
+  assert.equal(patientWithNotes.additionalNotes, 'Call after 5 PM');
+  assert.equal(patientWithNotes.hrStatus, 'Pending');
+  assert.equal((await request(`/api/patients/${firstPatientId}/hr-details`, {
+    method: 'PATCH', cookie: adminCookie, body: JSON.stringify({ status: 'Clear' })
+  })).response.status, 200, 'admins can also manage patient HR status');
+  assert.equal((await request('/api/workspace?view=Patients', { cookie: manager.cookie })).body.rows
+    .find(row => row.id === firstPatientId).hrStatus, 'Clear');
   const doctorPatients = await request('/api/workspace?view=My%20patients', { cookie: doctorA.cookie });
   const doctorPatient = doctorPatients.body.rows.find(row => row.id === firstPatientId);
   assert.equal(doctorPatient.phone, '');
@@ -1052,6 +1086,17 @@ test('server enforces sessions, roles, doctor scope and audit masking', async t 
   assert.equal(managerAppointmentOnlyRow.membershipId, `Appointment #${appointmentOnly.body.appointmentNumber}`);
   const managerAppointmentOnlyPatient = (await request('/api/workspace?view=Patients', { cookie: manager.cookie })).body.rows.find(row => row.id === appointmentOnly.body.patientId);
   assert.equal(managerAppointmentOnlyPatient.appointmentNumber, appointmentOnly.body.appointmentNumber);
+  assert.equal(managerAppointmentOnlyPatient.hasMembershipId, 0);
+  assert.equal(managerAppointmentOnlyPatient.patientType, '');
+  const savedPatientType = await request(`/api/patients/${appointmentOnly.body.patientId}/patient-type`, {
+    method: 'PATCH', cookie: manager.cookie, body: JSON.stringify({ patientType: 'Guest' })
+  });
+  assert.equal(savedPatientType.response.status, 200);
+  assert.equal((await request('/api/workspace?view=Patients', { cookie: manager.cookie })).body.rows
+    .find(row => row.id === appointmentOnly.body.patientId).patientType, 'Guest');
+  assert.equal((await request(`/api/patients/${appointmentOnly.body.patientId}/patient-type`, {
+    method: 'PATCH', cookie: gymkhana.cookie, body: JSON.stringify({ patientType: 'Staff' })
+  })).response.status, 403, 'patient type changes are restricted to management');
   const secondAppointmentOnly = await request('/api/checkins', { method: 'POST', cookie: receptionist.cookie, body: JSON.stringify({
     registrationMode: 'appointment', name: 'Second Admin ID Patient', phone: '03000000078', doctorId: doctorA.id,
     visitType: 'Consultation', date: dateOffset(31), time: '16:00', paymentMode: 'Unpaid', amountPaisa: 0
@@ -1092,6 +1137,13 @@ test('server enforces sessions, roles, doctor scope and audit masking', async t 
   assert.equal((await request(`/api/patients/${appointmentOnly.body.patientId}/membership`, { method: 'PATCH', cookie: manager.cookie, body: JSON.stringify({ membershipId: 'GYM-GUEST-77' }) })).response.status, 403);
   assert.equal((await request(`/api/patients/${appointmentOnly.body.patientId}/membership`, { method: 'PATCH', cookie: adminCookie, body: JSON.stringify({ membershipId: 'GYM-1001' }) })).response.status, 409);
   assert.equal((await request(`/api/patients/${appointmentOnly.body.patientId}/membership`, { method: 'PATCH', cookie: adminCookie, body: JSON.stringify({ membershipId: 'GYM-GUEST-77' }) })).response.status, 200);
+  assert.equal((await request(`/api/patients/${appointmentOnly.body.patientId}/patient-type`, {
+    method: 'PATCH', cookie: manager.cookie, body: JSON.stringify({ patientType: 'Guest' })
+  })).response.status, 409, 'patient type cannot be changed after a membership ID is assigned');
+  const newlyMembershipPatient = (await request('/api/workspace?view=Patients', { cookie: manager.cookie })).body.rows
+    .find(row => row.id === appointmentOnly.body.patientId);
+  assert.equal(newlyMembershipPatient.hasMembershipId, 1);
+  assert.equal(newlyMembershipPatient.patientType, '', 'assigning a membership ID clears the appointment-only patient type');
   assert.equal((await request(`/api/patients/${secondAppointmentOnly.body.patientId}/membership`, { method: 'PATCH', cookie: adminCookie, body: JSON.stringify({ membershipId: 'GYM-GUEST-77' }) })).response.status, 200);
   const adminAssignedPatients = (await request('/api/workspace?view=Patients', { cookie: adminCookie })).body.rows.filter(row => [appointmentOnly.body.patientId, secondAppointmentOnly.body.patientId].includes(row.id));
   assert.equal(adminAssignedPatients.length, 2);

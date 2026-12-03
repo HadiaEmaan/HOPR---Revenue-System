@@ -183,7 +183,7 @@ const db = {
   }
 };
 
-const schemaVersion = 2;
+const schemaVersion = 4;
 
 async function initializeSchema() {
 if (!tursoDatabaseUrl && !process.env.VERCEL) fs.mkdirSync(path.dirname(dbPath), { recursive: true });
@@ -214,6 +214,10 @@ await db.exec(`
     sessions_reception_updated INTEGER NOT NULL DEFAULT 0 CHECK (sessions_reception_updated IN (0,1)),
     age INTEGER CHECK (age IS NULL OR age BETWEEN 0 AND 130),
     condition TEXT NOT NULL DEFAULT '',
+    notes TEXT NOT NULL DEFAULT '',
+    additional_notes TEXT NOT NULL DEFAULT '',
+    hr_status TEXT NOT NULL DEFAULT 'Not available' CHECK (hr_status IN ('Pending','Clear','Not available')),
+    patient_type TEXT NOT NULL DEFAULT '',
     created_by TEXT NOT NULL REFERENCES users(id),
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
@@ -373,6 +377,18 @@ if (!patientColumns.some(column => column.name === 'sessions_prescribed')) {
 }
 if (!patientColumns.some(column => column.name === 'sessions_reception_updated')) {
   await db.exec('ALTER TABLE patients ADD COLUMN sessions_reception_updated INTEGER NOT NULL DEFAULT 0 CHECK (sessions_reception_updated IN (0,1))');
+}
+if (!patientColumns.some(column => column.name === 'notes')) {
+  await db.exec("ALTER TABLE patients ADD COLUMN notes TEXT NOT NULL DEFAULT ''");
+}
+if (!patientColumns.some(column => column.name === 'additional_notes')) {
+  await db.exec("ALTER TABLE patients ADD COLUMN additional_notes TEXT NOT NULL DEFAULT ''");
+}
+if (!patientColumns.some(column => column.name === 'hr_status')) {
+  await db.exec("ALTER TABLE patients ADD COLUMN hr_status TEXT NOT NULL DEFAULT 'Not available' CHECK (hr_status IN ('Pending','Clear','Not available'))");
+}
+if (!patientColumns.some(column => column.name === 'patient_type')) {
+  await db.exec("ALTER TABLE patients ADD COLUMN patient_type TEXT NOT NULL DEFAULT ''");
 }
 if (!appointmentColumns.some(column => column.name === 'visit_category')) {
   await db.exec("ALTER TABLE appointments ADD COLUMN visit_category TEXT NOT NULL DEFAULT ''");
@@ -1036,6 +1052,11 @@ async function getWorkspace(user, view, requestedMonth = '', requestedDate = '')
     const patientRoleFilter = user.role === 'doctor' ? `WHERE EXISTS (SELECT 1 FROM appointments a WHERE a.patient_id = p.id AND a.doctor_id = ?)` : '';
     const rows = await db.prepare(`SELECT p.id, p.name, p.age, ${['admin', 'manager', 'doctor'].includes(user.role) ? 'p.condition' : "''"} AS condition,
       ${['admin', 'manager', 'doctor'].includes(user.role) ? 'p.membership_id' : "''"} AS membershipId,
+      ${['admin', 'manager'].includes(user.role) ? 'p.notes' : "''"} AS notes,
+      ${['admin', 'manager'].includes(user.role) ? 'p.additional_notes' : "''"} AS additionalNotes,
+      ${['admin', 'manager'].includes(user.role) ? 'p.hr_status' : "'Not available'"} AS hrStatus,
+      ${['admin', 'manager'].includes(user.role) ? 'p.patient_type' : "''"} AS patientType,
+      ${['admin', 'manager'].includes(user.role) ? "CASE WHEN p.membership_id = '' THEN 0 ELSE 1 END" : 'NULL'} AS hasMembershipId,
       ${['admin', 'manager'].includes(user.role) ? 'p.phone' : "''"} AS phone,
       ${['admin', 'manager'].includes(user.role) ? 'p.sessions_prescribed' : 'NULL'} AS sessionsPrescribed,
       ${['admin', 'manager'].includes(user.role) ? 'p.sessions_reception_updated' : 'NULL'} AS sessionsReceptionUpdated,
@@ -1892,6 +1913,58 @@ async function routeApi(request, response, url) {
   }
 
   const patientMatch = url.pathname.match(/^\/api\/patients\/([A-Za-z0-9_-]+)$/);
+  const patientTypeMatch = url.pathname.match(/^\/api\/patients\/([A-Za-z0-9_-]+)\/patient-type$/);
+  if (patientTypeMatch && request.method === 'PATCH') {
+    if (!requireRole(user, ['admin', 'manager'])) return sendJson(response, 403, { error: 'Only Head / Admin and Clinic Manager can update patient type.' });
+    const body = await jsonBody(request, 1000);
+    if (Object.keys(body).length !== 1 || typeof body.patientType !== 'string' || body.patientType.length > 80) {
+      return sendJson(response, 400, { error: 'Patient type must be text no longer than 80 characters.' });
+    }
+    const patient = await db.prepare('SELECT membership_id AS membershipId FROM patients WHERE id = ?').get(patientTypeMatch[1]);
+    if (!patient) return sendJson(response, 404, { error: 'Patient not found.' });
+    if (patient.membershipId) return sendJson(response, 409, { error: 'Patient type is only available when no membership ID is assigned.' });
+    const result = await db.prepare("UPDATE patients SET patient_type = ? WHERE id = ? AND membership_id = ''")
+      .run(body.patientType.trim(), patientTypeMatch[1]);
+    if (!result.changes) return sendJson(response, 409, { error: 'Patient type is only available when no membership ID is assigned.' });
+    await audit(user.id, 'patient_type_updated', 'patient', patientTypeMatch[1], { updated: true });
+    return sendJson(response, 200, { ok: true });
+  }
+
+  const patientHrDetailsMatch = url.pathname.match(/^\/api\/patients\/([A-Za-z0-9_-]+)\/hr-details$/);
+  if (patientHrDetailsMatch && request.method === 'PATCH') {
+    if (!requireRole(user, ['admin', 'manager'])) return sendJson(response, 403, { error: 'Only Head / Admin and Clinic Manager can update patient HR notes and status.' });
+    const body = await jsonBody(request, 5000);
+    const allowedFields = new Set(['notes', 'additionalNotes', 'status']);
+    const fields = Object.keys(body);
+    if (!fields.length || fields.some(field => !allowedFields.has(field))) {
+      return sendJson(response, 400, { error: 'Update Notes, Additional notes, or Status.' });
+    }
+
+    const assignments = [];
+    const values = [];
+    if (Object.hasOwn(body, 'notes')) {
+      if (typeof body.notes !== 'string' || body.notes.length > 1000) return sendJson(response, 400, { error: 'Notes must be text no longer than 1,000 characters.' });
+      assignments.push('notes = ?');
+      values.push(body.notes.trim());
+    }
+    if (Object.hasOwn(body, 'additionalNotes')) {
+      if (typeof body.additionalNotes !== 'string' || body.additionalNotes.length > 2000) return sendJson(response, 400, { error: 'Additional notes must be text no longer than 2,000 characters.' });
+      assignments.push('additional_notes = ?');
+      values.push(body.additionalNotes.trim());
+    }
+    if (Object.hasOwn(body, 'status')) {
+      if (!['Pending', 'Clear', 'Not available'].includes(body.status)) return sendJson(response, 400, { error: 'Status must be Pending, Clear, or Not available.' });
+      assignments.push('hr_status = ?');
+      values.push(body.status);
+    }
+
+    const result = await db.prepare(`UPDATE patients SET ${assignments.join(', ')} WHERE id = ?`)
+      .run(...values, patientHrDetailsMatch[1]);
+    if (!result.changes) return sendJson(response, 404, { error: 'Patient not found.' });
+    await audit(user.id, 'patient_hr_details_updated', 'patient', patientHrDetailsMatch[1], { fields });
+    return sendJson(response, 200, { ok: true });
+  }
+
   if (patientMatch && request.method === 'PATCH') {
     if (user.role !== 'admin') return sendJson(response, 403, { error: 'Only Head / Admin can correct patient records.' });
     const body = await jsonBody(request, 3000);
@@ -2003,7 +2076,7 @@ async function routeApi(request, response, url) {
     if (await db.prepare("SELECT 1 FROM patients WHERE membership_id = ? COLLATE NOCASE AND membership_source = 'gymkhana' LIMIT 1").get(membershipId)) {
       return sendJson(response, 409, { error: 'That ID is already a Gymkhana membership number.' });
     }
-    const result = await db.prepare("UPDATE patients SET membership_id = ?, membership_source = 'admin' WHERE id = ? AND membership_id = ''").run(membershipId, patientMembershipMatch[1]);
+    const result = await db.prepare("UPDATE patients SET membership_id = ?, membership_source = 'admin', patient_type = '' WHERE id = ? AND membership_id = ''").run(membershipId, patientMembershipMatch[1]);
     if (!result.changes) {
       const patient = await db.prepare('SELECT membership_id FROM patients WHERE id = ?').get(patientMembershipMatch[1]);
       return patient ? sendJson(response, 409, { error: 'This patient already has an ID or the request is no longer available.' }) : sendJson(response, 404, { error: 'Patient record not found.' });
