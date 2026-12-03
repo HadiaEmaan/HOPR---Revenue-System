@@ -255,11 +255,11 @@ const workspaceHeadings = {
 
 function workspaceColumns(view) {
   const columns = {
-    'Appointments': [['appointmentNumber', 'Appointment ID'], ['sessionNumber', 'Session'], ['sessionsPrescribed', 'Sessions prescribed'], ['date', 'Date'], ['time', 'Time'], ['name', 'Patient'], ['membershipId', 'Membership / Appointment ID'], ['phone', 'Phone'], ['doctor', 'Doctor'], ['visit', 'Visit'], ['status', 'Appointment status'], ['paymentMode', 'Payment method'], ['amountPaisa', 'Amount'], ['paymentStatus', 'Payment status']],
+    'Appointments': [['appointmentNumber', 'Appointment ID'], ['sessionNumber', 'Session'], ['sessionsPrescribed', 'Sessions prescribed'], ['date', 'Date'], ['time', 'Time'], ['name', 'Patient'], ['membershipId', 'Membership / Appointment ID'], ['phone', 'Phone'], ['doctor', 'Doctor'], ['visit', 'Visit'], ['status', 'Appointment status'], ['attendanceStatus', 'Attendance'], ['paymentMode', 'Payment method'], ['amountPaisa', 'Amount'], ['paymentStatus', 'Payment status']],
     'My appointments': [['appointmentNumber', 'Appointment ID'], ['date', 'Date'], ['time', 'Time'], ['name', 'Patient'], ['membershipId', 'Membership ID'], ['condition', 'Condition'], ['visit', 'Visit'], ['status', 'Status']],
     'New patients': [['appointmentNumber', 'Appointment ID'], ['date', 'Date'], ['time', 'Time'], ['name', 'Patient'], ['membershipId', 'Membership ID'], ['condition', 'Condition'], ['visit', 'Visit'], ['status', 'Status'], ['assessmentStatus', 'History status']],
     'Live queue': [['time', 'Time'], ['name', 'Patient'], ['doctor', 'Doctor'], ['status', 'Status']],
-    'Patients': [['name', 'Patient'], ['membershipId', 'Membership / Admin ID'], ['appointmentNumber', 'Appointment ID'], ['patientStatus', 'Appointment status'], ['sessionsPrescribed', 'Sessions prescribed'], ['phone', 'Phone'], ['age', 'Age'], ['condition', 'Condition'], ['lastVisit', 'Last visit']],
+    'Patients': [['name', 'Patient'], ['membershipId', 'Membership / Admin ID'], ['appointmentNumber', 'Appointment ID'], ['patientStatus', 'Appointment status'], ['attendanceStatus', 'Attendance'], ['sessionsPrescribed', 'Sessions prescribed'], ['phone', 'Phone'], ['age', 'Age'], ['condition', 'Condition'], ['lastVisit', 'Last visit']],
     'Membership requests': [['name', 'Patient'], ['phone', 'Phone'], ['age', 'Age'], ['appointmentNumber', 'Appointment ID'], ['lastVisit', 'Last visit'], ['visitCount', 'Visits']],
     'My patients': [['name', 'Patient'], ['membershipId', 'Membership ID'], ['age', 'Age'], ['phone', 'Phone'], ['condition', 'Condition'], ['lastVisit', 'Last visit']],
     'Staff & shifts': [['name', 'Name'], ['email', 'Email'], ['role', 'Role'], ['active', 'Account'], ['joined', 'Added']],
@@ -325,7 +325,7 @@ function renderRowAction(view, row) {
 
 function renderWorkspaceTable(view, rows, tableId = 'workspaceTable') {
   const footfallDetail = view === 'Footfall detail' && currentUser.role === 'gymkhana';
-  const columns = workspaceColumns(view).filter(([key]) => !(view === 'Compliance' && currentUser.role === 'gymkhana' && key === 'notes') && !(view === 'My patients' && currentUser.role === 'doctor' && key === 'phone') && !(key === 'patientStatus' && !['admin', 'manager'].includes(currentUser.role)) && !(key === 'membershipId' && !['admin', 'manager', 'doctor'].includes(currentUser.role) && !footfallDetail) && !(key === 'phone' && !['admin', 'manager'].includes(currentUser.role) && !footfallDetail) && !(key === 'sessionNumber' && !['admin', 'manager', 'doctor'].includes(currentUser.role) && !footfallDetail) && !(key === 'sessionsPrescribed' && !['admin', 'manager'].includes(currentUser.role) && !footfallDetail) && !(['paymentMode', 'amountPaisa', 'paymentStatus', 'clubSharePaisa'].includes(key) && !['admin', 'manager'].includes(currentUser.role) && !footfallDetail));
+  const columns = workspaceColumns(view).filter(([key]) => !(view === 'Compliance' && currentUser.role === 'gymkhana' && key === 'notes') && !(view === 'My patients' && currentUser.role === 'doctor' && key === 'phone') && !(key === 'patientStatus' && !['admin', 'manager'].includes(currentUser.role)) && !(key === 'attendanceStatus' && !['admin', 'manager'].includes(currentUser.role)) && !(key === 'membershipId' && !['admin', 'manager', 'doctor'].includes(currentUser.role) && !footfallDetail) && !(key === 'phone' && !['admin', 'manager'].includes(currentUser.role) && !footfallDetail) && !(key === 'sessionNumber' && !['admin', 'manager', 'doctor'].includes(currentUser.role) && !footfallDetail) && !(key === 'sessionsPrescribed' && !['admin', 'manager'].includes(currentUser.role) && !footfallDetail) && !(['paymentMode', 'amountPaisa', 'paymentStatus', 'clubSharePaisa'].includes(key) && !['admin', 'manager'].includes(currentUser.role) && !footfallDetail));
   if (!rows.length) return '<div class="empty-state">No records found.</div>';
   const canManageAppointments = ['Appointments', 'Live queue'].includes(view) && ['admin', 'manager'].includes(currentUser.role);
   const canManagePayments = view === 'Receipts' && ['admin', 'manager'].includes(currentUser.role);
@@ -340,17 +340,23 @@ function renderWorkspaceTable(view, rows, tableId = 'workspaceTable') {
   const patientFullRecordColumn = view === 'Clinical records' && currentUser.role === 'admin';
   return `<div class="workspace-table-wrap"><table class="workspace-table" id="${tableId}">
     <thead><tr>${columns.map(([, label]) => `<th>${text(label)}</th>`).join('')}${invoiceColumn ? '<th>Invoice</th>' : ''}${patientFullRecordColumn ? '<th>Patient full record</th>' : ''}${deletePatientColumn ? `<th>${deletePatientRecordColumn ? 'Delete options (by Appointment ID)' : 'Delete appointment'}</th>` : ''}${actionHeader ? '<th>Actions</th>' : ''}</tr></thead>
-    <tbody>${rows.map(row => `<tr data-club-share-paisa="${Number(row.clubSharePaisa) || 0}" data-search="${text(Object.values(row).join(' ').toLowerCase())}">
+    <tbody>${rows.map(row => {
+      const attendance = ['Appointments', 'Patients'].includes(view) && ['admin', 'manager'].includes(currentUser.role)
+        ? String(row.attendanceStatus || '').toLowerCase()
+        : '';
+      return `<tr data-attendance="${text(attendance)}" data-club-share-paisa="${Number(row.clubSharePaisa) || 0}" data-search="${text(Object.values(row).join(' ').toLowerCase())}">
       ${columns.map(([key]) => `<td>${renderWorkspaceCell(view, row, key)}</td>`).join('')}
       ${invoiceColumn ? `<td><button type="button" data-action="open-invoice" data-id="${text(view === 'Receipts' ? row.appointmentId : row.id)}">Invoice</button></td>` : ''}
       ${patientFullRecordColumn ? `<td><button type="button" data-action="open-patient-full-record" data-id="${text(row.patientId)}">Open</button></td>` : ''}
       ${deletePatientColumn ? `<td>${deletePatientRecordColumn ? renderPatientDeleteOptions(row) : `<button class="danger-button" type="button" data-action="delete-patient-appointment" data-id="${text(row.id)}" data-appointment-number="${text(row.appointmentNumber ?? '')}" data-name="${text(row.patient || row.name)}" data-date="${text(row.date || row.recordDate || row.lastVisit || '')}" data-time="${text(row.time || '')}" ${row.appointmentNumber ? '' : 'disabled'}>Delete appointment</button>`}</td>` : ''}
       ${actionHeader ? `<td>${renderRowAction(view, row)}</td>` : ''}
-    </tr>`).join('')}</tbody></table></div>`;
+    </tr>`;
+    }).join('')}</tbody></table></div>`;
 }
 
 function renderWorkspaceCell(view, row, key) {
   if (key === 'patientStatus' && ['admin', 'manager'].includes(currentUser.role)) return renderPatientStatusControl(row);
+  if (key === 'attendanceStatus' && ['admin', 'manager'].includes(currentUser.role)) return renderAttendanceControl(row, view);
   if (key === 'status') return text(statusLabel(row[key]));
   if (key === 'sessionNumber' && ['admin', 'manager'].includes(currentUser.role)) {
     return `<input class="session-number-input" type="number" min="1" step="1" aria-label="Session number for ${text(row.patient || row.name)}" value="${text(row.sessionNumber)}" data-action="update-session" data-id="${text(row.id)}">`;
@@ -367,12 +373,26 @@ function renderWorkspaceCell(view, row, key) {
   return text(formatCell(key, row[key]));
 }
 
+function renderAttendanceControl(row, view) {
+  const appointments = view === 'Patients' ? JSON.parse(row.appointmentOptionsJson || '[]') : [];
+  const selectedAppointment = appointments.find(appointment => String(appointment.number) === String(row.appointmentNumber ?? ''));
+  const appointmentId = view === 'Patients' ? selectedAppointment?.id || '' : row.id;
+  const attendanceStatus = selectedAppointment?.attendanceStatus || row.attendanceStatus || '';
+  const appointmentLabel = selectedAppointment?.number || row.appointmentNumber || '';
+  const options = [
+    ['', 'Not recorded'],
+    ['Present', 'Present'],
+    ['Absent', 'Absent']
+  ].map(([value, label]) => `<option value="${value}" ${attendanceStatus === value ? 'selected' : ''}>${label}</option>`).join('');
+  return `<select aria-label="Attendance for appointment #${text(appointmentLabel)}" data-action="update-attendance" data-id="${text(appointmentId)}" data-appointment-number="${text(appointmentLabel)}" ${appointmentId ? '' : 'disabled'}>${options}</select>`;
+}
+
 function renderPatientDeleteOptions(row) {
   const appointments = JSON.parse(row.appointmentOptionsJson || '[]');
   const selectedNumber = String(row.appointmentNumber ?? '');
   const options = appointments.map(appointment => {
     const visitDate = appointment.date ? `${appointment.date}${appointment.time ? ` · ${appointment.time}` : ''}` : '';
-    return `<option value="${text(appointment.number)}" data-date="${text(appointment.date || '')}" data-time="${text(appointment.time || '')}" ${String(appointment.number) === selectedNumber ? 'selected' : ''}>Appointment #${text(appointment.number)}${visitDate ? ` · ${text(visitDate)}` : ''}</option>`;
+    return `<option value="${text(appointment.number)}" data-id="${text(appointment.id)}" data-status="${text(appointment.status)}" data-attendance-status="${text(appointment.attendanceStatus || '')}" data-date="${text(appointment.date || '')}" data-time="${text(appointment.time || '')}" ${String(appointment.number) === selectedNumber ? 'selected' : ''}>Appointment #${text(appointment.number)}${visitDate ? ` · ${text(visitDate)}` : ''}</option>`;
   }).join('');
   const disabled = appointments.length ? '' : 'disabled';
   return `<div class="patient-delete-options"><select aria-label="Choose appointment ID for ${text(row.name)}" data-action="select-patient-appointment">${options}</select><div class="patient-delete-actions"><button class="danger-button" type="button" data-action="delete-patient-record" data-id="${text(row.id)}" data-appointment-number="${text(selectedNumber)}" data-name="${text(row.name)}" ${disabled}>Delete patient record</button><button class="danger-button" type="button" data-action="delete-patient-appointment" data-id="${text(row.id)}" data-appointment-number="${text(selectedNumber)}" data-name="${text(row.name)}" ${disabled}>Delete appointment</button></div></div>`;
@@ -383,7 +403,7 @@ function renderPatientStatusControl(row) {
   const selectedNumber = String(row.appointmentNumber ?? '');
   const options = appointments.map(appointment => {
     const visitDate = appointment.date ? `${appointment.date}${appointment.time ? ` · ${appointment.time}` : ''}` : '';
-    return `<option value="${text(appointment.id)}" data-number="${text(appointment.number)}" data-date="${text(appointment.date || '')}" data-time="${text(appointment.time || '')}" data-status="${text(appointment.status)}" ${String(appointment.number) === selectedNumber ? 'selected' : ''}>Appointment #${text(appointment.number)}${visitDate ? ` · ${text(visitDate)}` : ''}</option>`;
+    return `<option value="${text(appointment.id)}" data-number="${text(appointment.number)}" data-date="${text(appointment.date || '')}" data-time="${text(appointment.time || '')}" data-status="${text(appointment.status)}" data-attendance-status="${text(appointment.attendanceStatus || '')}" ${String(appointment.number) === selectedNumber ? 'selected' : ''}>Appointment #${text(appointment.number)}${visitDate ? ` · ${text(visitDate)}` : ''}</option>`;
   }).join('');
   const selectedAppointment = appointments.find(appointment => String(appointment.number) === selectedNumber);
   const editableStatuses = currentUser.role === 'admin'
@@ -425,6 +445,15 @@ function syncPatientAppointmentControls(selector) {
     button.dataset.date = deleteDate;
     button.dataset.time = deleteTime;
   });
+  const attendanceControl = row.querySelector('[data-action="update-attendance"]');
+  const attendanceAppointment = statusAppointment?.selectedOptions[0] || selected;
+  if (attendanceControl) {
+    const attendanceStatus = attendanceAppointment.dataset.attendanceStatus || '';
+    attendanceControl.dataset.id = attendanceAppointment.dataset.id || attendanceAppointment.value || '';
+    attendanceControl.dataset.appointmentNumber = attendanceAppointment.dataset.number || attendanceAppointment.value || '';
+    attendanceControl.value = attendanceStatus;
+    row.dataset.attendance = attendanceStatus.toLowerCase();
+  }
 }
 
 async function updatePatientAppointmentStatus(control) {
@@ -439,6 +468,25 @@ async function updatePatientAppointmentStatus(control) {
     });
     await loadDashboard();
     showToast(`Appointment #${appointmentNumber} status changed to ${statusLabel(status)}.`);
+  } catch (error) {
+    showToast(error.message);
+    await loadDashboard();
+  } finally {
+    control.disabled = false;
+  }
+}
+
+async function updateAppointmentAttendance(control) {
+  const { id, appointmentNumber } = control.dataset;
+  if (!id) return;
+  control.disabled = true;
+  try {
+    const result = await api(`/api/appointments/${encodeURIComponent(id)}/attendance`, {
+      method: 'PATCH',
+      body: JSON.stringify({ attendanceStatus: control.value })
+    });
+    await loadDashboard();
+    showToast(`Appointment #${appointmentNumber} attendance saved as ${result.attendanceStatus || 'Not recorded'}.`);
   } catch (error) {
     showToast(error.message);
     await loadDashboard();
@@ -954,6 +1002,7 @@ function renderWorkspace(view, data) {
       element.addEventListener('change', () => syncPatientAppointmentControls(element));
     }
     else if (element.dataset.action === 'update-patient-status') element.addEventListener('change', () => updatePatientAppointmentStatus(element));
+    else if (element.dataset.action === 'update-attendance') element.addEventListener('change', () => updateAppointmentAttendance(element));
     else if (element.tagName === 'SELECT') element.addEventListener('change', () => element.dataset.action === 'payment-status' ? updatePaymentStatus(element.dataset.id, element.value, view) : updateTask(element.dataset.id, element.value));
     else if (element.dataset.action === 'update-session') element.addEventListener('change', () => updateSessionNumber(element, view));
     else if (element.dataset.action === 'update-prescribed-sessions') element.addEventListener('change', () => updatePrescribedSessions(element, view));

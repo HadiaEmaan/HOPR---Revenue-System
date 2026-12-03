@@ -686,7 +686,7 @@ test('server enforces sessions, roles, doctor scope and audit masking', async t 
   const indexPage = await fetch(`${baseUrl}/`);
   assert.equal(indexPage.status, 200);
   assert.equal(indexPage.headers.get('cache-control'), 'no-cache');
-  assert.match(await indexPage.text(), /secure-app\.js\?v=admin-password-controls-20261127a/, 'admin password controls should load as a fresh client bundle');
+  assert.match(await indexPage.text(), /secure-app\.js\?v=attendance-colors-20261203a/, 'attendance controls should load as a fresh client bundle');
   const assessmentUiSource = await assessmentUi.text();
   assert.match(assessmentUiSource, /function profileNameFor\(user\)[\s\S]*if \(user\.role !== 'doctor'\) return user\.name;[\s\S]*return name \? `Dr\. \$\{name\}` : 'Doctor';/, 'doctor dashboard profiles should show the doctor title with the name');
   assert.match(assessmentUiSource, /'#profileName'\)\.textContent = profileNameFor\(user\)/, 'the authenticated profile should render the doctor display name');
@@ -697,6 +697,8 @@ test('server enforces sessions, roles, doctor scope and audit masking', async t 
   assert.match(assessmentUiSource, /view === 'Inventory' && \['admin', 'manager'\]\.includes\(currentUser\.role\)/, 'clinic managers should be able to manage inventory in the same workspace');
   assert.match(assessmentUiSource, /const invoiceColumn = \['Appointments', 'Receipts'\]/, 'clinic manager invoice records should include an invoice action');
   assert.match(assessmentUiSource, /\['patientStatus', 'Appointment status'\]/, 'the Patients table should place appointment status beside its appointment ID');
+  assert.match(assessmentUiSource, /\['attendanceStatus', 'Attendance'\]/, 'Appointments and Patients tables should include attendance controls');
+  assert.match(assessmentUiSource, /data-action="update-attendance"/, 'attendance controls should save attendance for an appointment');
   assert.match(assessmentUiSource, /key === 'patientStatus' && !\['admin', 'manager'\]\.includes\(currentUser\.role\)/, 'only admins and clinic managers should see the Patients status column');
   assert.match(assessmentUiSource, /data-action="update-patient-status"/, 'the Patients page should allow appointment status changes');
   assert.match(assessmentUiSource, /async function updatePatientAppointmentStatus/, 'patient status changes should save immediately');
@@ -927,6 +929,35 @@ test('server enforces sessions, roles, doctor scope and audit masking', async t 
     .find(appointment => appointment.number === scheduledAppointment.appointmentNumber);
   assert.equal(scheduledPatientAppointment.id, scheduledAppointment.id);
   assert.equal(scheduledPatientAppointment.status, 'Waiting');
+  assert.equal(scheduledPatientAppointment.attendanceStatus, null, 'attendance should remain unrecorded until staff select a value');
+  assert.equal((await request(`/api/appointments/${scheduledAppointment.id}/attendance`, {
+    method: 'PATCH', cookie: gymkhana.cookie, body: JSON.stringify({ attendanceStatus: 'Present' })
+  })).response.status, 403, 'non-management roles cannot update attendance');
+  assert.equal((await request(`/api/appointments/${scheduledAppointment.id}/attendance`, {
+    method: 'PATCH', cookie: manager.cookie, body: JSON.stringify({ attendanceStatus: 'Maybe' })
+  })).response.status, 400, 'attendance accepts only Present, Absent, or not recorded');
+  const presentAttendance = await request(`/api/appointments/${scheduledAppointment.id}/attendance`, {
+    method: 'PATCH', cookie: manager.cookie, body: JSON.stringify({ attendanceStatus: 'Present' })
+  });
+  assert.equal(presentAttendance.response.status, 200, JSON.stringify(presentAttendance.body));
+  assert.equal(presentAttendance.body.attendanceStatus, 'Present');
+  const presentAppointment = (await request('/api/workspace?view=Appointments', { cookie: manager.cookie })).body.rows
+    .find(row => row.id === scheduledAppointment.id);
+  assert.equal(presentAppointment.attendanceStatus, 'Present');
+  const presentPatient = (await request('/api/workspace?view=Patients', { cookie: manager.cookie })).body.rows
+    .find(row => row.id === scheduledAppointment.patientId);
+  assert.equal(JSON.parse(presentPatient.appointmentOptionsJson).find(appointment => appointment.id === scheduledAppointment.id).attendanceStatus, 'Present');
+  const absentAttendance = await request(`/api/appointments/${scheduledAppointment.id}/attendance`, {
+    method: 'PATCH', cookie: adminCookie, body: JSON.stringify({ attendanceStatus: 'Absent' })
+  });
+  assert.equal(absentAttendance.response.status, 200);
+  assert.equal((await request('/api/workspace?view=Appointments', { cookie: adminCookie })).body.rows
+    .find(row => row.id === scheduledAppointment.id).attendanceStatus, 'Absent');
+  const clearedAttendance = await request(`/api/appointments/${scheduledAppointment.id}/attendance`, {
+    method: 'PATCH', cookie: manager.cookie, body: JSON.stringify({ attendanceStatus: '' })
+  });
+  assert.equal(clearedAttendance.response.status, 200);
+  assert.equal(clearedAttendance.body.attendanceStatus, null, 'staff should be able to clear attendance back to unrecorded');
   assert.equal((await request(`/api/appointments/${scheduledAppointment.id}`, {
     method: 'PATCH', cookie: manager.cookie, body: JSON.stringify({ status: 'Cancelled' })
   })).response.status, 403, 'clinic managers can only set the supported patient-screen statuses');

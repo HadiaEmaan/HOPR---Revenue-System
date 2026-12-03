@@ -183,7 +183,7 @@ const db = {
   }
 };
 
-const schemaVersion = 1;
+const schemaVersion = 2;
 
 async function initializeSchema() {
 if (!tursoDatabaseUrl && !process.env.VERCEL) fs.mkdirSync(path.dirname(dbPath), { recursive: true });
@@ -226,6 +226,7 @@ await db.exec(`
     visit_type TEXT NOT NULL CHECK (visit_type IN ('New patient','Follow-up')),
     visit_category TEXT NOT NULL DEFAULT '',
     session_number INTEGER NOT NULL DEFAULT 1 CHECK (session_number > 0),
+    attendance_status TEXT CHECK (attendance_status IN ('Present','Absent')),
     status TEXT NOT NULL DEFAULT 'Confirmed' CHECK (status IN ('Confirmed','Waiting','In session','Completed','Cancelled')),
     created_by TEXT NOT NULL REFERENCES users(id),
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -384,6 +385,9 @@ if (!appointmentColumns.some(column => column.name === 'session_number')) {
   )
   UPDATE appointments SET session_number = (SELECT session_number FROM numbered WHERE numbered.id = appointments.id)
   WHERE id IN (SELECT id FROM numbered)`);
+}
+if (!appointmentColumns.some(column => column.name === 'attendance_status')) {
+  await db.exec("ALTER TABLE appointments ADD COLUMN attendance_status TEXT CHECK (attendance_status IN ('Present','Absent'))");
 }
 await db.exec('DROP INDEX IF EXISTS patients_membership_id_unique');
 await db.exec("CREATE UNIQUE INDEX IF NOT EXISTS patients_gymkhana_membership_id_unique ON patients(membership_id COLLATE NOCASE) WHERE membership_id != '' AND membership_source = 'gymkhana'");
@@ -1008,6 +1012,7 @@ async function getWorkspace(user, view, requestedMonth = '', requestedDate = '')
   if (view === 'Appointments' || view === 'My appointments' || view === 'Live queue') {
     const statusFilter = view === 'Live queue' ? " AND a.status IN ('Waiting','In session','Completed')" : '';
     const rows = await db.prepare(`SELECT a.id, ref.appointment_number AS appointmentNumber, a.appointment_date AS date, a.appointment_time AS time, COALESCE(NULLIF(a.visit_category, ''), a.visit_type) AS visit, a.status,
+      ${['admin', 'manager'].includes(user.role) ? 'a.attendance_status' : 'NULL'} AS attendanceStatus,
       p.id AS patientId, p.name, ${['admin', 'doctor'].includes(user.role) ? 'p.condition' : "''"} AS condition,
       ${['admin', 'manager'].includes(user.role) ? "COALESCE(NULLIF(p.membership_id, ''), 'Appointment #' || ref.appointment_number)" : user.role === 'doctor' && view === 'My appointments' ? 'p.membership_id' : "''"} AS membershipId,
       ${['admin', 'manager'].includes(user.role) ? 'p.phone' : "''"} AS phone,
@@ -1037,9 +1042,11 @@ async function getWorkspace(user, view, requestedMonth = '', requestedDate = '')
       (SELECT ar.appointment_number FROM appointments a JOIN appointment_references ar ON ar.appointment_id = a.id
         WHERE a.patient_id = p.id${user.role === 'doctor' ? ' AND a.doctor_id = ?' : ''}
         ORDER BY a.appointment_date DESC, a.appointment_time DESC LIMIT 1) AS appointmentNumber,
-      ${['admin', 'manager'].includes(user.role) ? `(SELECT json_group_array(json_object('id', appointmentId, 'number', appointmentNumber, 'date', appointmentDate, 'time', appointmentTime, 'status', status))
+      ${['admin', 'manager'].includes(user.role) ? `(SELECT a.attendance_status FROM appointments a
+        WHERE a.patient_id = p.id ORDER BY a.appointment_date DESC, a.appointment_time DESC LIMIT 1)` : 'NULL'} AS attendanceStatus,
+      ${['admin', 'manager'].includes(user.role) ? `(SELECT json_group_array(json_object('id', appointmentId, 'number', appointmentNumber, 'date', appointmentDate, 'time', appointmentTime, 'status', status, 'attendanceStatus', attendanceStatus))
         FROM (SELECT a.id AS appointmentId, ar.appointment_number AS appointmentNumber,
-            a.appointment_date AS appointmentDate, a.appointment_time AS appointmentTime, a.status
+            a.appointment_date AS appointmentDate, a.appointment_time AS appointmentTime, a.status, a.attendance_status AS attendanceStatus
           FROM appointments a JOIN appointment_references ar ON ar.appointment_id = a.id
           WHERE a.patient_id = p.id ORDER BY a.appointment_date DESC, a.appointment_time DESC))` : "'[]'"} AS appointmentOptionsJson,
       (SELECT MAX(a.appointment_date) FROM appointments a WHERE a.patient_id = p.id${user.role === 'doctor' ? ' AND a.doctor_id = ?' : ''}) AS lastVisit
@@ -1631,6 +1638,21 @@ async function routeApi(request, response, url) {
       .run(noteId, assignment.patient_id, user.id, appointmentId, note, treatmentPlan, nextVisit);
     await audit(user.id, 'clinical_note_created', 'patient', assignment.patient_id);
     return sendJson(response, 201, { ok: true, id: noteId });
+  }
+
+  const attendanceMatch = url.pathname.match(/^\/api\/appointments\/([A-Za-z0-9_-]+)\/attendance$/);
+  if (attendanceMatch && request.method === 'PATCH') {
+    if (!requireRole(user, ['admin', 'manager'])) return sendJson(response, 403, { error: 'Only Head / Admin and Clinic Manager can update attendance.' });
+    const body = await jsonBody(request, 1000);
+    if (Object.keys(body).length !== 1 || !['', 'Present', 'Absent'].includes(body.attendanceStatus)) {
+      return sendJson(response, 400, { error: 'Attendance must be Present, Absent, or Not recorded.' });
+    }
+    const attendanceStatus = body.attendanceStatus || null;
+    const result = await db.prepare('UPDATE appointments SET attendance_status = ? WHERE id = ?')
+      .run(attendanceStatus, attendanceMatch[1]);
+    if (!result.changes) return sendJson(response, 404, { error: 'Appointment not found.' });
+    await audit(user.id, 'appointment_attendance_updated', 'appointment', attendanceMatch[1], { attendanceStatus: attendanceStatus || 'Not recorded' });
+    return sendJson(response, 200, { ok: true, attendanceStatus });
   }
 
   const appointmentMatch = url.pathname.match(/^\/api\/appointments\/([A-Za-z0-9_-]+)$/);
