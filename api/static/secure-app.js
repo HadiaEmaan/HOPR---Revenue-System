@@ -380,7 +380,7 @@ function renderAttendanceControl(row, view) {
   const attendanceStatus = selectedAppointment?.attendanceStatus || row.attendanceStatus || '';
   const appointmentLabel = selectedAppointment?.number || row.appointmentNumber || '';
   const options = [
-    ['', 'Not recorded'],
+    ['', 'No Status'],
     ['Present', 'Present'],
     ['Absent', 'Absent']
   ].map(([value, label]) => `<option value="${value}" ${attendanceStatus === value ? 'selected' : ''}>${label}</option>`).join('');
