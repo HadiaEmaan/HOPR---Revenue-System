@@ -121,6 +121,7 @@
         <label class="field">Patient name<input name="name" required maxlength="80" placeholder="e.g. Ayesha Khan"></label>
         <label class="field" id="membershipField">Membership ID<input id="membershipIdInput" name="membershipId" required maxlength="64" autocomplete="off" placeholder="Enter member ID"></label>
         <label class="field" id="appointmentIdField" hidden>Appointment ID<input name="appointmentIdPreview" readonly placeholder="Generated after saving"></label>
+        <label class="field" id="patientTypeField" hidden>Who<input name="patientType" maxlength="80" autocomplete="off" placeholder="Imam father, Guest, Staff, etc."></label>
         <label class="field">Phone number<input name="phone" required inputmode="tel" maxlength="24" placeholder="03xx xxx xxxx"></label>
         <label class="field">Age<input name="age" type="number" min="0" max="130" placeholder="Optional"></label>
         <label class="field">Assigned doctor<select name="doctor"><option>Dr. Ayesha Malik</option><option>Dr. Hamza Raza</option><option>Dr. Sara Ahmed</option></select></label>
@@ -182,6 +183,6 @@
     </form>
   </dialog>
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="secure-app.js?v=patient-id-type-20261203a"></script>
+  <script src="secure-app.js?v=appointment-who-20261203a"></script>
 </body>
 </html>

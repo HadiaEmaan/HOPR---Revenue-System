@@ -686,7 +686,10 @@ test('server enforces sessions, roles, doctor scope and audit masking', async t 
   const indexPage = await fetch(`${baseUrl}/`);
   assert.equal(indexPage.status, 200);
   assert.equal(indexPage.headers.get('cache-control'), 'no-cache');
-  assert.match(await indexPage.text(), /secure-app\.js\?v=patient-id-type-20261203a/, 'appointment-only patient type controls should load as a fresh client bundle');
+  const indexPageSource = await indexPage.text();
+  assert.match(indexPageSource, /secure-app\.js\?v=appointment-who-20261203a/, 'appointment-only Who controls should load as a fresh client bundle');
+  assert.match(indexPageSource, /id="appointmentIdField" hidden>Appointment ID<input name="appointmentIdPreview" readonly placeholder="Generated after saving"/, 'appointment IDs should stay automatically generated');
+  assert.match(indexPageSource, /id="patientTypeField" hidden>Who<input name="patientType" maxlength="80"[^>]*placeholder="Imam father, Guest, Staff, etc\."/);
   const assessmentUiSource = await assessmentUi.text();
   assert.match(assessmentUiSource, /function profileNameFor\(user\)[\s\S]*if \(user\.role !== 'doctor'\) return user\.name;[\s\S]*return name \? `Dr\. \$\{name\}` : 'Doctor';/, 'doctor dashboard profiles should show the doctor title with the name');
   assert.match(assessmentUiSource, /'#profileName'\)\.textContent = profileNameFor\(user\)/, 'the authenticated profile should render the doctor display name');
@@ -699,9 +702,9 @@ test('server enforces sessions, roles, doctor scope and audit masking', async t 
   assert.match(assessmentUiSource, /\['patientStatus', 'Appointment status'\]/, 'the Patients table should place appointment status beside its appointment ID');
   assert.match(assessmentUiSource, /\['attendanceStatus', 'Attendance'\]/, 'Appointments and Patients tables should include attendance controls');
   assert.match(assessmentUiSource, /\['notes', 'Notes'\].*\['additionalNotes', 'Additional notes'\].*\['hrStatus', 'Status'\]/, 'the Patients table should include HR notes and status columns');
-  assert.match(assessmentUiSource, /\['patientType', 'Patient type'\]/, 'the Patients table should include the patient type field');
-  assert.match(assessmentUiSource, /if \(row\.hasMembershipId\) return ''/, 'the patient type field should be hidden when a membership ID exists');
-  assert.match(assessmentUiSource, /placeholder="Staff, Guest, etc\."/);
+  assert.match(assessmentUiSource, /#patientTypeField'\)\.hidden = !appointmentOnly/, 'the Who field should only show for appointment-only registration');
+  assert.match(assessmentUiSource, /patientType: form\.get\('patientType'\)/, 'the check-in form should submit the optional Who label');
+  assert.match(assessmentUiSource, /<small>Who: \$\{text\(row\.patientType\)\}<\/small>/, 'the Who label should appear inside the membership/appointment ID cell');
   assert.match(assessmentUiSource, /data-action="update-attendance"/, 'attendance controls should save attendance for an appointment');
   assert.match(assessmentUiSource, /data-action="update-patient-hr-details"/, 'HR patient notes and status should save when changed');
   assert.match(assessmentUiSource, /key === 'patientStatus' && !\['admin', 'manager'\]\.includes\(currentUser\.role\)/, 'only admins and clinic managers should see the Patients status column');
@@ -1061,8 +1064,12 @@ test('server enforces sessions, roles, doctor scope and audit masking', async t 
   const invalidDay = await request('/api/dashboard?date=2026-02-30&mode=day', { cookie: adminCookie });
   assert.equal(invalidDay.body.schedule.selectedDate, clinicToday);
 
+  const overlongWho = await request('/api/checkins', { method: 'POST', cookie: manager.cookie, body: JSON.stringify({
+    registrationMode: 'appointment', patientType: 'x'.repeat(81)
+  }) });
+  assert.equal(overlongWho.response.status, 400, 'Who labels must be limited to 80 characters');
   const appointmentOnly = await request('/api/checkins', { method: 'POST', cookie: receptionist.cookie, body: JSON.stringify({
-    registrationMode: 'appointment', name: 'Gymkhana Guest', phone: '03000000077', doctorId: doctorA.id,
+    registrationMode: 'appointment', patientType: 'Imam father', name: 'Gymkhana Guest', phone: '03000000077', doctorId: doctorA.id,
     visitType: 'Consultation', date: dateOffset(30), time: '15:00', paymentMode: 'Unpaid', amountPaisa: 0
   }) });
   assert.equal(appointmentOnly.response.status, 201);
@@ -1084,19 +1091,12 @@ test('server enforces sessions, roles, doctor scope and audit masking', async t 
   assert.equal(appointmentOnlyRow.visit, 'Consultation');
   const managerAppointmentOnlyRow = (await request('/api/workspace?view=Appointments', { cookie: manager.cookie })).body.rows.find(row => row.id === appointmentOnly.body.appointmentId);
   assert.equal(managerAppointmentOnlyRow.membershipId, `Appointment #${appointmentOnly.body.appointmentNumber}`);
+  assert.equal(managerAppointmentOnlyRow.hasMembershipId, 0);
+  assert.equal(managerAppointmentOnlyRow.patientType, 'Imam father');
   const managerAppointmentOnlyPatient = (await request('/api/workspace?view=Patients', { cookie: manager.cookie })).body.rows.find(row => row.id === appointmentOnly.body.patientId);
   assert.equal(managerAppointmentOnlyPatient.appointmentNumber, appointmentOnly.body.appointmentNumber);
   assert.equal(managerAppointmentOnlyPatient.hasMembershipId, 0);
-  assert.equal(managerAppointmentOnlyPatient.patientType, '');
-  const savedPatientType = await request(`/api/patients/${appointmentOnly.body.patientId}/patient-type`, {
-    method: 'PATCH', cookie: manager.cookie, body: JSON.stringify({ patientType: 'Guest' })
-  });
-  assert.equal(savedPatientType.response.status, 200);
-  assert.equal((await request('/api/workspace?view=Patients', { cookie: manager.cookie })).body.rows
-    .find(row => row.id === appointmentOnly.body.patientId).patientType, 'Guest');
-  assert.equal((await request(`/api/patients/${appointmentOnly.body.patientId}/patient-type`, {
-    method: 'PATCH', cookie: gymkhana.cookie, body: JSON.stringify({ patientType: 'Staff' })
-  })).response.status, 403, 'patient type changes are restricted to management');
+  assert.equal(managerAppointmentOnlyPatient.patientType, 'Imam father');
   const secondAppointmentOnly = await request('/api/checkins', { method: 'POST', cookie: receptionist.cookie, body: JSON.stringify({
     registrationMode: 'appointment', name: 'Second Admin ID Patient', phone: '03000000078', doctorId: doctorA.id,
     visitType: 'Consultation', date: dateOffset(31), time: '16:00', paymentMode: 'Unpaid', amountPaisa: 0
@@ -1137,13 +1137,10 @@ test('server enforces sessions, roles, doctor scope and audit masking', async t 
   assert.equal((await request(`/api/patients/${appointmentOnly.body.patientId}/membership`, { method: 'PATCH', cookie: manager.cookie, body: JSON.stringify({ membershipId: 'GYM-GUEST-77' }) })).response.status, 403);
   assert.equal((await request(`/api/patients/${appointmentOnly.body.patientId}/membership`, { method: 'PATCH', cookie: adminCookie, body: JSON.stringify({ membershipId: 'GYM-1001' }) })).response.status, 409);
   assert.equal((await request(`/api/patients/${appointmentOnly.body.patientId}/membership`, { method: 'PATCH', cookie: adminCookie, body: JSON.stringify({ membershipId: 'GYM-GUEST-77' }) })).response.status, 200);
-  assert.equal((await request(`/api/patients/${appointmentOnly.body.patientId}/patient-type`, {
-    method: 'PATCH', cookie: manager.cookie, body: JSON.stringify({ patientType: 'Guest' })
-  })).response.status, 409, 'patient type cannot be changed after a membership ID is assigned');
   const newlyMembershipPatient = (await request('/api/workspace?view=Patients', { cookie: manager.cookie })).body.rows
     .find(row => row.id === appointmentOnly.body.patientId);
   assert.equal(newlyMembershipPatient.hasMembershipId, 1);
-  assert.equal(newlyMembershipPatient.patientType, '', 'assigning a membership ID clears the appointment-only patient type');
+  assert.equal(newlyMembershipPatient.patientType, '', 'assigning a membership ID clears the appointment-only Who label');
   assert.equal((await request(`/api/patients/${secondAppointmentOnly.body.patientId}/membership`, { method: 'PATCH', cookie: adminCookie, body: JSON.stringify({ membershipId: 'GYM-GUEST-77' }) })).response.status, 200);
   const adminAssignedPatients = (await request('/api/workspace?view=Patients', { cookie: adminCookie })).body.rows.filter(row => [appointmentOnly.body.patientId, secondAppointmentOnly.body.patientId].includes(row.id));
   assert.equal(adminAssignedPatients.length, 2);

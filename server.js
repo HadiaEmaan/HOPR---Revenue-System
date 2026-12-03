@@ -1031,6 +1031,8 @@ async function getWorkspace(user, view, requestedMonth = '', requestedDate = '')
       ${['admin', 'manager'].includes(user.role) ? 'a.attendance_status' : 'NULL'} AS attendanceStatus,
       p.id AS patientId, p.name, ${['admin', 'doctor'].includes(user.role) ? 'p.condition' : "''"} AS condition,
       ${['admin', 'manager'].includes(user.role) ? "COALESCE(NULLIF(p.membership_id, ''), 'Appointment #' || ref.appointment_number)" : user.role === 'doctor' && view === 'My appointments' ? 'p.membership_id' : "''"} AS membershipId,
+      ${['admin', 'manager'].includes(user.role) ? 'p.patient_type' : "''"} AS patientType,
+      ${['admin', 'manager'].includes(user.role) ? "CASE WHEN p.membership_id = '' THEN 0 ELSE 1 END" : 'NULL'} AS hasMembershipId,
       ${['admin', 'manager'].includes(user.role) ? 'p.phone' : "''"} AS phone,
       ${['admin', 'manager'].includes(user.role) ? 'p.sessions_prescribed' : 'NULL'} AS sessionsPrescribed,
       ${['admin', 'manager'].includes(user.role) ? 'p.sessions_reception_updated' : 'NULL'} AS sessionsReceptionUpdated,
@@ -1518,6 +1520,8 @@ async function routeApi(request, response, url) {
     const phone = typeof body.phone === 'string' ? body.phone.trim().slice(0, 24) : '';
     const registrationMode = body.registrationMode === 'appointment' ? 'appointment' : 'membership';
     const membershipId = registrationMode === 'membership' && typeof body.membershipId === 'string' ? body.membershipId.trim().slice(0, 64) : '';
+    const patientType = registrationMode === 'appointment' && typeof body.patientType === 'string' ? body.patientType.trim() : '';
+    if (patientType.length > 80) return sendJson(response, 400, { error: 'Who must be 80 characters or fewer.' });
     const age = Number.isInteger(body.age) && body.age >= 0 && body.age <= 130 ? body.age : null;
     const condition = typeof body.condition === 'string' ? body.condition.trim().slice(0, 100) : '';
     const date = typeof body.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(body.date) ? body.date : todayString();
@@ -1553,8 +1557,8 @@ async function routeApi(request, response, url) {
       existingPatient = Boolean(existingRecord);
       patientId = existingRecord?.id || makeId('pat');
       if (!existingPatient) {
-        await db.prepare('INSERT INTO patients (id, name, phone, membership_id, sessions_prescribed, age, condition, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
-          .run(patientId, name, phone, membershipId, sessionsPrescribed, age, condition, user.id);
+        await db.prepare('INSERT INTO patients (id, name, phone, membership_id, patient_type, sessions_prescribed, age, condition, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+          .run(patientId, name, phone, membershipId, patientType, sessionsPrescribed, age, condition, user.id);
       } else if (user.role === 'manager' && sessionsPrescribed !== null) {
         await db.prepare('UPDATE patients SET sessions_prescribed = COALESCE(sessions_prescribed, ?) WHERE id = ?')
           .run(sessionsPrescribed, patientId);
@@ -1913,23 +1917,6 @@ async function routeApi(request, response, url) {
   }
 
   const patientMatch = url.pathname.match(/^\/api\/patients\/([A-Za-z0-9_-]+)$/);
-  const patientTypeMatch = url.pathname.match(/^\/api\/patients\/([A-Za-z0-9_-]+)\/patient-type$/);
-  if (patientTypeMatch && request.method === 'PATCH') {
-    if (!requireRole(user, ['admin', 'manager'])) return sendJson(response, 403, { error: 'Only Head / Admin and Clinic Manager can update patient type.' });
-    const body = await jsonBody(request, 1000);
-    if (Object.keys(body).length !== 1 || typeof body.patientType !== 'string' || body.patientType.length > 80) {
-      return sendJson(response, 400, { error: 'Patient type must be text no longer than 80 characters.' });
-    }
-    const patient = await db.prepare('SELECT membership_id AS membershipId FROM patients WHERE id = ?').get(patientTypeMatch[1]);
-    if (!patient) return sendJson(response, 404, { error: 'Patient not found.' });
-    if (patient.membershipId) return sendJson(response, 409, { error: 'Patient type is only available when no membership ID is assigned.' });
-    const result = await db.prepare("UPDATE patients SET patient_type = ? WHERE id = ? AND membership_id = ''")
-      .run(body.patientType.trim(), patientTypeMatch[1]);
-    if (!result.changes) return sendJson(response, 409, { error: 'Patient type is only available when no membership ID is assigned.' });
-    await audit(user.id, 'patient_type_updated', 'patient', patientTypeMatch[1], { updated: true });
-    return sendJson(response, 200, { ok: true });
-  }
-
   const patientHrDetailsMatch = url.pathname.match(/^\/api\/patients\/([A-Za-z0-9_-]+)\/hr-details$/);
   if (patientHrDetailsMatch && request.method === 'PATCH') {
     if (!requireRole(user, ['admin', 'manager'])) return sendJson(response, 403, { error: 'Only Head / Admin and Clinic Manager can update patient HR notes and status.' });
