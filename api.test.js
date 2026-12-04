@@ -11,6 +11,154 @@ const { spawn, spawnSync } = require('node:child_process');
 const { DatabaseSync } = require('node:sqlite');
 const { PDFDocument } = require('pdf-lib');
 const ExcelJS = require('exceljs');
+const { parsePatientWorkbook } = require('./patient-history-import');
+
+test('patient history parsing preserves sheet dates and fills blank spreadsheet cells', async () => {
+  const workbook = new ExcelJS.Workbook();
+  const sheet = workbook.addWorksheet('25 May');
+  sheet.addRow(['Patient Name', 'Date', 'Membership No', 'Doctor', 'Notes']);
+  sheet.addRow(['Sample Patient', '25th May, 2025', '', '', 'Paid']);
+  sheet.addRow(['Second Patient', 'Evening', '', '', 'Follow-up']);
+
+  const payload = await parsePatientWorkbook(await workbook.xlsx.writeBuffer());
+  assert.equal(payload.summary.totalRecords, 2);
+  assert.equal(payload.summary.dateMin, '2026-05-25');
+  assert.equal(payload.records[0].recordDate, '2026-05-25');
+  assert.equal(payload.records[0].membershipId, '-');
+  assert.equal(payload.records[0].doctor, '-');
+  assert.equal(payload.records[0].fields['Membership No'], '-');
+  assert.equal(payload.records[0].fields.Doctor, '-');
+  assert.equal(payload.records[1].recordDate, '2026-05-25');
+  assert.equal(payload.records[1].fields.Date, 'Evening');
+});
+
+test('admin patient history import is staged, cancellable, backed up and date-filtered', async t => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hopr-pms-history-import-test-'));
+  const databasePath = path.join(tempDir, 'clinic.sqlite');
+  const port = await new Promise((resolve, reject) => {
+    const probe = net.createServer();
+    probe.once('error', reject);
+    probe.listen(0, '127.0.0.1', () => {
+      const selectedPort = probe.address().port;
+      probe.close(error => error ? reject(error) : resolve(selectedPort));
+    });
+  });
+  const serverBootstrap = "const http = require('node:http'); const handler = require('./server'); http.createServer(handler).listen(Number(process.env.PORT), '127.0.0.1');";
+  const child = spawn(process.execPath, ['-e', serverBootstrap], {
+    cwd: __dirname,
+    env: { ...process.env, PORT: String(port), PMS_DB_PATH: databasePath, NODE_ENV: 'test' },
+    stdio: ['ignore', 'ignore', 'pipe']
+  });
+  let serverError = '';
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', chunk => { serverError += chunk; });
+  t.after(async () => {
+    if (child.exitCode === null) {
+      child.kill();
+      await new Promise(resolve => child.once('exit', resolve));
+    }
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  const baseUrl = `http://127.0.0.1:${port}`;
+  let ready = false;
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    if (child.exitCode !== null) break;
+    try {
+      await fetch(`${baseUrl}/api/setup-status`);
+      ready = true;
+      break;
+    } catch { await new Promise(resolve => setTimeout(resolve, 50)); }
+  }
+  assert.equal(ready, true, `server did not start: ${serverError}`);
+
+  const request = async (route, { method = 'GET', body, cookie } = {}) => {
+    const response = await fetch(`${baseUrl}${route}`, {
+      method,
+      headers: {
+        ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+        ...(cookie ? { Cookie: cookie } : {})
+      },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) })
+    });
+    return { response, body: await response.json() };
+  };
+  const password = crypto.randomBytes(24).toString('base64url');
+  const setup = await request('/api/setup', {
+    method: 'POST',
+    body: { name: 'History Admin', email: 'history-admin@example.test', password }
+  });
+  assert.equal(setup.response.status, 201, JSON.stringify(setup.body));
+  const cookie = setup.response.headers.get('set-cookie').split(';')[0];
+
+  const existingDb = new DatabaseSync(databasePath);
+  try {
+    existingDb.prepare(`INSERT INTO historical_patient_records
+      (id, record_date, record_type, source_sheet, source_row, patient_name, contact,
+       membership_id, time_value, doctor, fields_json)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+      'old:1', '2026-05-25', 'daily', 'Old sheet', 2, 'Old Patient', '-', '-', '-', '-',
+      JSON.stringify({ Patient: 'Old Patient', Doctor: '-' })
+    );
+  } finally {
+    existingDb.close();
+  }
+
+  const stagedRecord = {
+    recordDate: '2026-05-25',
+    recordType: 'daily',
+    sourceSheet: '25 May',
+    sourceRow: 2,
+    patientName: 'New Patient',
+    contact: '-',
+    membershipId: '-',
+    time: '-',
+    doctor: '-',
+    fields: { Patient: 'New Patient', Date: '2026-05-25', Doctor: '-' }
+  };
+  const cancelledStart = await request('/api/patient-history/import/start', {
+    method: 'POST', cookie, body: { expectedCount: 1, sourceFilename: 'cancel.json' }
+  });
+  assert.equal(cancelledStart.response.status, 201, JSON.stringify(cancelledStart.body));
+  const cancelledChunk = await request('/api/patient-history/import/chunk', {
+    method: 'POST', cookie,
+    body: { importId: cancelledStart.body.importId, startIndex: 0, records: [stagedRecord] }
+  });
+  assert.equal(cancelledChunk.response.status, 200, JSON.stringify(cancelledChunk.body));
+  const cancelled = await request('/api/patient-history/import/cancel', {
+    method: 'POST', cookie, body: { importId: cancelledStart.body.importId }
+  });
+  assert.equal(cancelled.response.status, 200, JSON.stringify(cancelled.body));
+  const unchangedDashboard = await request('/api/dashboard?date=2026-05-25', { cookie });
+  assert.deepEqual(unchangedDashboard.body.historicalRecords.map(record => record.name), ['Old Patient']);
+
+  const started = await request('/api/patient-history/import/start', {
+    method: 'POST', cookie, body: { expectedCount: 1, sourceFilename: 'Patient Record.xlsx' }
+  });
+  assert.equal(started.response.status, 201, JSON.stringify(started.body));
+  const chunk = await request('/api/patient-history/import/chunk', {
+    method: 'POST', cookie, body: { importId: started.body.importId, startIndex: 0, records: [stagedRecord] }
+  });
+  assert.equal(chunk.response.status, 200, JSON.stringify(chunk.body));
+  const complete = await request('/api/patient-history/import/complete', {
+    method: 'POST', cookie, body: { importId: started.body.importId }
+  });
+  assert.equal(complete.response.status, 200, JSON.stringify(complete.body));
+  assert.equal(complete.body.recordCount, 1);
+  const dashboard = await request('/api/dashboard?date=2026-05-25', { cookie });
+  assert.deepEqual(dashboard.body.historicalRecords.map(record => record.name), ['New Patient']);
+  assert.equal((await request('/api/session', { cookie })).response.status, 200);
+
+  const backupDb = new DatabaseSync(databasePath);
+  try {
+    const backup = backupDb.prepare('SELECT record_count FROM patient_history_import_backups ORDER BY created_at DESC LIMIT 1').get();
+    assert.equal(Number(backup.record_count), 1);
+    assert.equal(Number(backupDb.prepare(`SELECT COUNT(*) AS count FROM patient_history_import_backup_rows
+      WHERE table_name = 'historical_patient_records' AND record_json LIKE '%Old Patient%'`).get().count), 1);
+  } finally {
+    backupDb.close();
+  }
+});
 
 test('Vercel-bundled static assets stay in sync with root assets', () => {
   const assetNames = [
@@ -688,7 +836,7 @@ test('server enforces sessions, roles, doctor scope and audit masking', async t 
   assert.equal(indexPage.status, 200);
   assert.equal(indexPage.headers.get('cache-control'), 'no-cache');
   const indexPageSource = await indexPage.text();
-  assert.match(indexPageSource, /secure-app\.js\?v=month-end-export-20261203a/, 'package tracking and monthly reports should load as a fresh client bundle');
+  assert.match(indexPageSource, /secure-app\.js\?v=patient-history-import-20261204a/, 'the latest patient history and dashboard date picker code should load as a fresh client bundle');
   assert.match(indexPageSource, /id="packageSelection" name="packageSelection"/, 'check-in should capture explicit package purchases');
   assert.match(indexPageSource, /name="packagePurchaseDate" type="date"/, 'package purchases should record their purchase date');
   assert.match(indexPageSource, /id="appointmentIdField" hidden>Appointment ID<input name="appointmentIdPreview" readonly placeholder="Generated after saving"/, 'appointment IDs should stay automatically generated');

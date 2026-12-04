@@ -78,7 +78,7 @@
         <section class="content-grid">
           <article class="panel schedule-panel" id="primaryPanel">
             <div class="panel-heading"><div><p class="eyebrow">YOUR CLINIC, AT A GLANCE</p><h2 id="primaryTitle">Today’s appointments</h2></div><button class="text-button" id="viewAllButton">View schedule <span></span></button></div>
-            <div class="schedule-toolbar"><div class="date-control"><button id="previousSchedule" type="button" aria-label="Previous day">‹</button><b id="scheduleDateLabel">Today</b><button id="nextSchedule" type="button" aria-label="Next day">›</button></div><div class="view-toggle" role="group" aria-label="Schedule range"><button id="dayViewButton" class="selected" type="button" aria-pressed="true">Day</button><button id="weekViewButton" type="button" aria-pressed="false">Week</button></div></div>
+            <div class="schedule-toolbar"><div class="date-control"><button id="previousSchedule" type="button" aria-label="Previous day">‹</button><b id="scheduleDateLabel">Today</b><button id="nextSchedule" type="button" aria-label="Next day">›</button></div><label class="schedule-date-input">Go to date<input id="scheduleDatePicker" type="date" aria-label="Choose schedule date"></label><div class="view-toggle" role="group" aria-label="Schedule range"><button id="dayViewButton" class="selected" type="button" aria-pressed="true">Day</button><button id="weekViewButton" type="button" aria-pressed="false">Week</button></div></div>
             <div class="appointment-list" id="appointmentList"></div>
           </article>
 
@@ -112,6 +112,7 @@
     </main>
   </div>
 
+  <input id="patientHistoryImportFile" type="file" accept=".json,application/json" hidden>
   <dialog class="modal" id="checkinModal" aria-labelledby="modalTitle">
     <form id="checkinForm" method="dialog">
       <div class="modal-header"><div><p class="eyebrow">FRONT DESK</p><h2 id="modalTitle">Register a patient</h2></div><button class="icon-button" type="button" id="closeModal" aria-label="Close form">×</button></div>
@@ -185,6 +186,6 @@
     </form>
   </dialog>
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="secure-app.js?v=month-end-export-20261203a"></script>
+  <script src="secure-app.js?v=patient-history-import-20261204a"></script>
 </body>
 </html>

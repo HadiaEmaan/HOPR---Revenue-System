@@ -118,6 +118,10 @@ In Admin **Clinical records**, **Patient full record → Open** shows the patien
 
 Doctors can mark an assigned appointment **In progress** while examining the patient, then **Mark complete** when finished. Admin, Clinic Manager/HR, and other dashboard users can see the patient's **In progress** status in their appointment list and live queue; in-progress visits are prioritized in the shared dashboard queue, which refreshes automatically.
 
+## Importing historical patient records
+
+The admin-only **Import history** action replaces active patient and appointment history with the prepared spreadsheet rows. First deploy the updated PMS code, then from the `PMS` directory prepare the JSON locally with `node .\prepare-patient-history-import.js ".\Patient Record.xlsx" ".\data\patient-history-import.json"`. Sign in as Admin on the live site, select **Import history**, choose that JSON file, and confirm the replacement. The import is staged before the replacement; cancelling or a failed upload leaves existing records untouched. On completion, a database backup of the replaced patient-related rows is retained, while staff accounts and clinic settings remain. Imported records appear on the dashboard for the selected date; the picker supports navigating directly to a date. Keep the spreadsheet and generated JSON private, and do not commit or upload either to a third-party service.
+
 ## Clearing clinic data
 
 To permanently remove all records from a local SQLite-compatible database while keeping the single admin account, stop the PMS server and run `node clear-data.js` from the `PMS` folder. The script prompts for the exact word `CLEAR`; it creates no backup, removes clinic records, audit history, all sessions and login throttles, and any legacy generated assessment PDFs, and clears appointment numbering. It refuses to run if the database does not contain exactly one admin account. It does not operate on a Turso database. Set `PMS_DB_PATH` in the same environment when the application uses a non-default local database.

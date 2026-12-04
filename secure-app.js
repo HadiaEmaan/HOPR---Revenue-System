@@ -170,11 +170,12 @@ function scheduleLabel(schedule) {
 function renderVisits(data) {
   $('#primaryTitle').textContent = `${currentUser.role === 'doctor' ? 'My appointments' : currentUser.role === 'gymkhana' ? 'Clinic activity' : 'Appointments'} · ${scheduleLabel(data.schedule)}`;
   const visits = data.visits || [];
+  const historicalRecords = data.historicalRecords || [];
   if (currentUser.role === 'gymkhana') {
     $('#appointmentList').innerHTML = visits.length ? visits.map(visit => `<div class="appointment-row"><span class="appointment-time">${text(visit.time)}</span><div class="patient-main"><span class="avatar" aria-hidden="true">•</span><div class="patient-info"><b>${text(visit.name)}</b><small>Physiotherapy visit</small></div></div><div class="appointment-meta"><span class="status ${statusClass(visit.status)}">${text(statusLabel(visit.status))}</span></div></div>`).join('') : '<div class="empty-state">No visits recorded for this period.</div>';
     return;
   }
-  $('#appointmentList').innerHTML = visits.length ? visits.map(visit => {
+  const visitMarkup = visits.map(visit => {
     const detail = currentUser.role === 'manager' ? visit.doctor : visit.area || 'Assessment pending';
     const timeLabel = data.schedule.mode === 'week' ? `${shortDate(visit.date)} · ${visit.time}` : visit.time;
     const appointmentReference = visit.appointmentNumber ? ` · Appointment #${visit.appointmentNumber}` : '';
@@ -182,7 +183,13 @@ function renderVisits(data) {
       ? `${visit.status !== 'In session' ? `<button type="button" class="complete-appointment-button" data-action="start-appointment" data-id="${text(visit.id)}">In progress</button>` : ''}<button type="button" class="complete-appointment-button" data-action="complete-appointment" data-id="${text(visit.id)}">Mark complete</button>`
       : '';
     return `<div class="appointment-row"><span class="appointment-time">${text(timeLabel)}</span><div class="patient-main"><span class="avatar">${text(initialsFor(visit.name))}</span><div class="patient-info"><b>${text(visit.name)}</b><small>${text(visit.visit)} · ${text(detail)}${text(appointmentReference)}</small></div></div><div class="appointment-meta"><span class="status ${statusClass(visit.status)}">${text(statusLabel(visit.status))}</span><small>${currentUser.role === 'doctor' ? '' : text(visit.doctor)}</small>${doctorActions}</div></div>`;
-  }).join('') : '<div class="empty-state">No appointments are scheduled for today.</div>';
+  }).join('');
+  const historyMarkup = historicalRecords.map(record => {
+    const fields = Object.entries(record.fields || {}).map(([name, value]) => `<div class="historical-record-field"><b>${text(name)}</b><span>${text(value || '-')}</span></div>`).join('');
+    const recordType = record.recordType === 'monthly-summary' ? 'Monthly summary' : 'Spreadsheet history';
+    return `<article class="historical-record"><header class="historical-record-heading"><div><b>${text(record.name || '-')}</b><small>${text(record.date || '-')} · ${text(record.time || '-')} · Doctor: ${text(record.doctor || '-')}</small></div><span class="historical-record-type">${text(recordType)}</span></header><div class="historical-record-fields">${fields}</div><footer class="historical-record-source">${text(record.sourceSheet)} · Row ${text(record.sourceRow)}</footer></article>`;
+  }).join('');
+  $('#appointmentList').innerHTML = `${visitMarkup}${historyMarkup}${visitMarkup || historyMarkup ? '' : '<div class="empty-state">No patient records are available for this date.</div>'}`;
 }
 
 function renderQueue(data) {
@@ -243,7 +250,7 @@ function renderDashboard(data) {
   $('#headingActions').innerHTML = currentUser.role === 'manager'
     ? '<button class="button primary-button" id="newVisitButton">＋ &nbsp; Patient check-in</button>'
     : currentUser.role === 'admin'
-      ? '<button class="button secondary-button" id="newUserButton">＋ &nbsp; Add staff</button><button class="button primary-button" id="newVisitButton">＋ &nbsp; New appointment</button>'
+      ? '<button class="button secondary-button" id="importPatientHistoryButton">Import history</button><button class="button secondary-button" id="newUserButton">＋ &nbsp; Add staff</button><button class="button primary-button" id="newVisitButton">＋ &nbsp; New appointment</button>'
       : currentUser.role === 'doctor'
           ? '<button class="button primary-button" id="newVisitButton">＋ &nbsp; Add session note</button>'
           : '';
@@ -253,6 +260,7 @@ function renderDashboard(data) {
   renderQueue(data);
   renderSummary(data);
   $('#scheduleDateLabel').textContent = scheduleLabel(data.schedule);
+  $('#scheduleDatePicker').value = data.schedule.selectedDate;
   $('#previousSchedule').setAttribute('aria-label', data.schedule.mode === 'week' ? 'Previous week' : 'Previous day');
   $('#nextSchedule').setAttribute('aria-label', data.schedule.mode === 'week' ? 'Next week' : 'Next day');
   $('#dayViewButton').classList.toggle('selected', data.schedule.mode === 'day');
@@ -264,6 +272,7 @@ function renderDashboard(data) {
     openCheckin();
   });
   $('#newUserButton')?.addEventListener('click', createStaffAccount);
+  $('#importPatientHistoryButton')?.addEventListener('click', () => $('#patientHistoryImportFile').click());
   $('#appointmentList').querySelectorAll('[data-action="complete-appointment"]').forEach(button => button.addEventListener('click', () => markAppointmentComplete(button.dataset.id)));
   populateDoctors(data.doctors || []);
 }
@@ -1501,6 +1510,81 @@ async function loadDashboard() {
   }
 }
 
+async function uploadPatientHistoryImport(file) {
+  let payload;
+  try {
+    payload = JSON.parse(await file.text());
+  } catch {
+    throw new Error('The selected file is not valid patient-history import JSON.');
+  }
+  if (payload?.formatVersion !== 1 || !Array.isArray(payload.records) || payload.records.length < 1 || payload.records.length > 20000) {
+    throw new Error('The selected file does not contain a supported patient-history import.');
+  }
+  const summary = payload.summary || {};
+  const dateRange = summary.dateMin && summary.dateMax ? `${summary.dateMin} to ${summary.dateMax}` : 'some undated records';
+  const confirmed = window.confirm(
+    `Replace existing patient and appointment history with ${payload.records.length} spreadsheet rows (${dateRange})? Existing clinical notes, payments, invoices, assessments and packages will be archived. Staff accounts and clinic settings will remain.`
+  );
+  if (!confirmed) {
+    showToast('Import cancelled. No database records were changed.');
+    return;
+  }
+
+  let importId = null;
+  let completed = false;
+  try {
+    const started = await api('/api/patient-history/import/start', {
+      method: 'POST',
+      body: JSON.stringify({ expectedCount: payload.records.length, sourceFilename: file.name })
+    });
+    importId = started.importId;
+    let batch = [];
+    let batchBytes = 0;
+    let startIndex = 0;
+    const encoder = new TextEncoder();
+    const sendBatch = async () => {
+      if (!batch.length) return;
+      const currentBatch = batch;
+      await api('/api/patient-history/import/chunk', {
+        method: 'POST',
+        body: JSON.stringify({ importId, startIndex, records: currentBatch })
+      });
+      startIndex += currentBatch.length;
+      batch = [];
+      batchBytes = 0;
+    };
+    for (const record of payload.records) {
+      const recordBytes = encoder.encode(JSON.stringify(record)).byteLength;
+      if (recordBytes > 350000) throw new Error('A spreadsheet row is too large to import safely.');
+      if (batch.length && (batch.length >= 100 || batchBytes + recordBytes > 350000)) await sendBatch();
+      batch.push(record);
+      batchBytes += recordBytes;
+    }
+    await sendBatch();
+    const result = await api('/api/patient-history/import/complete', {
+      method: 'POST',
+      body: JSON.stringify({ importId })
+    });
+    completed = true;
+    selectedScheduleDate = result.dateMin || selectedScheduleDate || clinicToday();
+    scheduleMode = 'day';
+    await loadDashboard();
+    showToast(`Imported ${result.recordCount} history rows. Backup was saved before replacement.`);
+  } catch (error) {
+    if (importId && !completed) {
+      try {
+        await api('/api/patient-history/import/cancel', {
+          method: 'POST',
+          body: JSON.stringify({ importId })
+        });
+      } catch (cleanupError) {
+        throw new Error(`${error.message} Staging cleanup also failed: ${cleanupError.message}`);
+      }
+    }
+    throw error;
+  }
+}
+
 async function markAppointmentComplete(appointmentId) {
   return updateDoctorAppointmentStatus(appointmentId, 'Completed');
 }
@@ -1789,6 +1873,13 @@ $('#previousSchedule').addEventListener('click', () => {
   selectedScheduleDate = shiftScheduleDate(selectedScheduleDate, scheduleMode === 'week' ? -7 : -1);
   loadDashboard();
 });
+$('#scheduleDatePicker').addEventListener('change', () => {
+  const selectedDate = $('#scheduleDatePicker').value;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(selectedDate)) return;
+  selectedScheduleDate = selectedDate;
+  scheduleMode = 'day';
+  loadDashboard();
+});
 $('#nextSchedule').addEventListener('click', () => {
   selectedScheduleDate ||= clinicToday();
   selectedScheduleDate = shiftScheduleDate(selectedScheduleDate, scheduleMode === 'week' ? 7 : 1);
@@ -1805,6 +1896,18 @@ $('#weekViewButton').addEventListener('click', () => {
 $('#viewAllButton').addEventListener('click', () => {
   scheduleMode = 'week';
   loadDashboard();
+});
+$('#patientHistoryImportFile').addEventListener('change', async event => {
+  const input = event.currentTarget;
+  const [file] = input.files || [];
+  if (!file) return;
+  try {
+    await uploadPatientHistoryImport(file);
+  } catch (error) {
+    showToast(error.message);
+  } finally {
+    input.value = '';
+  }
 });
 
 async function showInitialSetupIfRequired() {

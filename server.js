@@ -182,6 +182,21 @@ const db = {
       for (const sqlStatement of statements) await connection.execute(sqlStatement);
     }
   },
+  async batch(statements, mode = 'write') {
+    const connection = activeConnection();
+    const normalized = statements.map(statement => ({
+      sql: statement.sql,
+      args: (statement.args || []).map(value => value === undefined ? null : value)
+    }));
+    if (typeof connection.batch === 'function') {
+      return connection === dbClient
+        ? connection.batch(normalized, mode)
+        : connection.batch(normalized);
+    }
+    const results = [];
+    for (const statement of normalized) results.push(await connection.execute(statement));
+    return results;
+  },
   get isTransaction() {
     return Boolean(requestContext.getStore()?.transaction);
   },
@@ -190,7 +205,7 @@ const db = {
   }
 };
 
-const schemaVersion = 6;
+const schemaVersion = 7;
 
 async function initializeSchema() {
 if (!tursoDatabaseUrl && !process.env.VERCEL) fs.mkdirSync(path.dirname(dbPath), { recursive: true });
@@ -240,6 +255,58 @@ await db.exec(`
     recorded_by TEXT NOT NULL REFERENCES users(id),
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
+  CREATE TABLE IF NOT EXISTS historical_patient_records (
+    id TEXT PRIMARY KEY,
+    record_date TEXT,
+    record_type TEXT NOT NULL CHECK (record_type IN ('daily','monthly-summary')),
+    source_sheet TEXT NOT NULL,
+    source_row INTEGER NOT NULL,
+    patient_name TEXT NOT NULL DEFAULT '-',
+    contact TEXT NOT NULL DEFAULT '-',
+    membership_id TEXT NOT NULL DEFAULT '-',
+    time_value TEXT NOT NULL DEFAULT '-',
+    doctor TEXT NOT NULL DEFAULT '-',
+    fields_json TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS historical_patient_records_date_idx
+    ON historical_patient_records(record_date, time_value, source_sheet, source_row);
+  CREATE TABLE IF NOT EXISTS patient_history_import_sessions (
+    id TEXT PRIMARY KEY,
+    source_filename TEXT NOT NULL,
+    expected_count INTEGER NOT NULL CHECK (expected_count > 0),
+    staged_count INTEGER NOT NULL DEFAULT 0 CHECK (staged_count >= 0),
+    created_by TEXT NOT NULL REFERENCES users(id),
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+  CREATE TABLE IF NOT EXISTS patient_history_import_staging (
+    import_id TEXT NOT NULL REFERENCES patient_history_import_sessions(id) ON DELETE CASCADE,
+    record_number INTEGER NOT NULL,
+    record_date TEXT,
+    record_type TEXT NOT NULL CHECK (record_type IN ('daily','monthly-summary')),
+    source_sheet TEXT NOT NULL,
+    source_row INTEGER NOT NULL,
+    patient_name TEXT NOT NULL,
+    contact TEXT NOT NULL,
+    membership_id TEXT NOT NULL,
+    time_value TEXT NOT NULL,
+    doctor TEXT NOT NULL,
+    fields_json TEXT NOT NULL,
+    PRIMARY KEY (import_id, record_number)
+  );
+  CREATE TABLE IF NOT EXISTS patient_history_import_backups (
+    id TEXT PRIMARY KEY,
+    source_filename TEXT NOT NULL,
+    record_count INTEGER NOT NULL,
+    created_by TEXT NOT NULL REFERENCES users(id),
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+  CREATE TABLE IF NOT EXISTS patient_history_import_backup_rows (
+    backup_id TEXT NOT NULL REFERENCES patient_history_import_backups(id),
+    table_name TEXT NOT NULL,
+    record_json TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS patient_history_backup_rows_id_idx
+    ON patient_history_import_backup_rows(backup_id, table_name);
   CREATE TABLE IF NOT EXISTS appointments (
     id TEXT PRIMARY KEY,
     patient_id TEXT NOT NULL REFERENCES patients(id),
@@ -907,6 +974,108 @@ function jsonBody(request, maxBytes = 12000) {
   });
 }
 
+function importText(value, fieldName, maxLength = 500) {
+  if (typeof value !== 'string') throw Object.assign(new Error(`Invalid ${fieldName} in import data.`), { status: 400 });
+  const normalized = value.trim() || '-';
+  if (normalized.length > maxLength) throw Object.assign(new Error(`${fieldName} exceeds the import limit.`), { status: 400 });
+  return normalized;
+}
+
+function validateImportedHistoryRecord(record) {
+  if (!record || typeof record !== 'object' || Array.isArray(record)) {
+    throw Object.assign(new Error('Invalid record in import data.'), { status: 400 });
+  }
+  const recordDate = record.recordDate === null ? null : record.recordDate;
+  if (recordDate !== null && !isIsoDate(recordDate)) {
+    throw Object.assign(new Error('Import records must use valid ISO dates or be undated.'), { status: 400 });
+  }
+  if (!['daily', 'monthly-summary'].includes(record.recordType)) {
+    throw Object.assign(new Error('Invalid imported record type.'), { status: 400 });
+  }
+  if (!Number.isInteger(record.sourceRow) || record.sourceRow < 1 || record.sourceRow > 1000000) {
+    throw Object.assign(new Error('Invalid source row in import data.'), { status: 400 });
+  }
+  if (!record.fields || typeof record.fields !== 'object' || Array.isArray(record.fields)) {
+    throw Object.assign(new Error('Import records must include their spreadsheet fields.'), { status: 400 });
+  }
+  const entries = Object.entries(record.fields);
+  if (!entries.length || entries.length > 50) {
+    throw Object.assign(new Error('Import records must contain between 1 and 50 spreadsheet fields.'), { status: 400 });
+  }
+  const fields = {};
+  for (const [key, value] of entries) {
+    const field = importText(key, 'spreadsheet field name', 120);
+    fields[field] = importText(value, field, 16000);
+  }
+  const doctor = importText(record.doctor ?? fields.Doctor ?? '-', 'doctor');
+  fields.Doctor = doctor;
+  const fieldsJson = JSON.stringify(fields);
+  if (Buffer.byteLength(fieldsJson) > 40000) {
+    throw Object.assign(new Error('A spreadsheet row exceeds the import size limit.'), { status: 400 });
+  }
+  return {
+    recordDate,
+    recordType: record.recordType,
+    sourceSheet: importText(record.sourceSheet, 'source sheet', 120),
+    sourceRow: record.sourceRow,
+    patientName: importText(record.patientName, 'patient name'),
+    contact: importText(record.contact, 'contact number'),
+    membershipId: importText(record.membershipId, 'membership ID'),
+    time: importText(record.time, 'time'),
+    doctor,
+    fieldsJson
+  };
+}
+
+async function backupPatientHistory(importId, sourceFilename, userId) {
+  await db.prepare(`INSERT INTO patient_history_import_backups (id, source_filename, record_count, created_by)
+    VALUES (?, ?, 0, ?)`).run(importId, sourceFilename, userId);
+
+  const tables = [
+    { name: 'historical_patient_records' },
+    { name: 'patients' },
+    { name: 'patient_packages' },
+    { name: 'appointments' },
+    { name: 'appointment_references' },
+    { name: 'payments' },
+    { name: 'invoices' },
+    { name: 'patient_assessments' },
+    { name: 'clinical_notes' },
+    { name: 'audit_log', where: " WHERE entity_type IN ('patient','appointment')" }
+  ];
+  for (const table of tables) {
+    const columns = await db.prepare(`PRAGMA table_info("${table.name}")`).all();
+    if (!columns.length) continue;
+    const jsonPairs = columns.map(column => {
+      const key = `'${column.name.replace(/'/g, "''")}'`;
+      const identifier = `"${column.name.replace(/"/g, '""')}"`;
+      return `${key}, ${identifier}`;
+    }).join(', ');
+    await db.prepare(`INSERT INTO patient_history_import_backup_rows (backup_id, table_name, record_json)
+      SELECT ?, ?, json_object(${jsonPairs}) FROM "${table.name}"${table.where || ''}`)
+      .run(importId, table.name);
+  }
+  const count = Number((await db.prepare('SELECT COUNT(*) AS count FROM patient_history_import_backup_rows WHERE backup_id = ?').get(importId)).count);
+  await db.prepare('UPDATE patient_history_import_backups SET record_count = ? WHERE id = ?').run(count, importId);
+}
+
+async function clearActivePatientHistory() {
+  await db.prepare('DELETE FROM historical_patient_records').run();
+  for (const table of [
+    'invoices',
+    'patient_assessments',
+    'payments',
+    'appointment_references',
+    'clinical_notes',
+    'patient_packages',
+    'appointments',
+    'patients'
+  ]) {
+    await db.prepare(`DELETE FROM "${table}"`).run();
+  }
+  await db.prepare("DELETE FROM audit_log WHERE entity_type IN ('patient','appointment')").run();
+}
+
 function assertSameOrigin(request) {
   const origin = request.headers.origin;
   if (!origin) return;
@@ -986,6 +1155,23 @@ async function dashboard(user, selectedDate, mode) {
     WHERE a.appointment_date BETWEEN ? AND ? AND a.status != 'Cancelled'${whereDoctor}
     ORDER BY a.appointment_date, a.appointment_time LIMIT 500
   `).all(...params);
+  const canSeeImportedHistory = ['admin', 'manager'].includes(user.role);
+  const historicalRecords = canSeeImportedHistory
+    ? (await db.prepare(`SELECT id, record_date AS date, record_type AS recordType, source_sheet AS sourceSheet,
+        source_row AS sourceRow, patient_name AS name, contact, membership_id AS membershipId,
+        time_value AS time, doctor, fields_json AS fieldsJson
+      FROM historical_patient_records
+      WHERE record_date BETWEEN ? AND ? OR record_date IS NULL
+      ORDER BY record_date IS NULL, record_date, time_value, source_sheet, source_row
+      LIMIT 1500`).all(range.startDate, range.endDate)).map(record => ({
+      ...record,
+      fields: JSON.parse(record.fieldsJson)
+    }))
+    : [];
+  const importedVisitCount = canSeeImportedHistory
+    ? Number((await db.prepare(`SELECT COUNT(*) AS count FROM historical_patient_records
+      WHERE record_date BETWEEN ? AND ?`).get(range.startDate, range.endDate)).count)
+    : 0;
   const assignedPatients = user.role === 'doctor'
     ? await db.prepare(`SELECT p.id, p.name, p.condition, MAX(a.appointment_date) AS lastVisit
       FROM appointments a JOIN patients p ON p.id = a.patient_id
@@ -1011,8 +1197,9 @@ async function dashboard(user, selectedDate, mode) {
   return {
     user: { ...user, roleLabel: labels[user.role] },
     schedule,
-    metrics: { visitsToday: visits.length, waiting: waiting.length, revenuePaisa: revenue, staffOnDuty: countUsers, visitsMonth: monthlyCount },
+    metrics: { visitsToday: visits.length + importedVisitCount, waiting: waiting.length, revenuePaisa: revenue, staffOnDuty: countUsers, visitsMonth: monthlyCount },
     visits,
+    historicalRecords,
     assignedPatients,
     queue,
     doctors
@@ -1533,6 +1720,139 @@ async function routeApi(request, response, url) {
     await revokeUserSessions(target.id);
     await audit(user.id, 'staff_password_reset', 'user', target.id);
     return sendJson(response, 200, { ok: true });
+  }
+
+  if (url.pathname === '/api/patient-history/import/start' && request.method === 'POST') {
+    if (user.role !== 'admin') return sendJson(response, 403, { error: 'Only Head / Admin can replace patient history.' });
+    const body = await jsonBody(request, 3000);
+    const expectedCount = Number(body.expectedCount);
+    if (!Number.isInteger(expectedCount) || expectedCount < 1 || expectedCount > 20000) {
+      return sendJson(response, 400, { error: 'The import must contain between 1 and 20,000 records.' });
+    }
+    const rawFilename = typeof body.sourceFilename === 'string' ? body.sourceFilename : 'patient-history-import.json';
+    const sourceFilename = path.basename(rawFilename.replace(/\\/g, '/')).slice(0, 160) || 'patient-history-import.json';
+    const importId = makeId('history_import');
+    try {
+      await db.exec('BEGIN IMMEDIATE');
+      await db.prepare("DELETE FROM patient_history_import_sessions WHERE created_at < datetime('now', '-1 day')").run();
+      const activeImport = await db.prepare(`SELECT id FROM patient_history_import_sessions
+        WHERE created_by = ? AND created_at >= datetime('now', '-1 day') LIMIT 1`).get(user.id);
+      if (activeImport) {
+        await db.exec('ROLLBACK');
+        return sendJson(response, 409, { error: 'A patient history import is already in progress.' });
+      }
+      await db.prepare(`INSERT INTO patient_history_import_sessions
+        (id, source_filename, expected_count, created_by) VALUES (?, ?, ?, ?)`)
+        .run(importId, sourceFilename, expectedCount, user.id);
+      await db.exec('COMMIT');
+    } catch (error) {
+      if (db.isTransaction) await db.exec('ROLLBACK');
+      throw error;
+    }
+    return sendJson(response, 201, { importId, expectedCount });
+  }
+
+  if (url.pathname === '/api/patient-history/import/chunk' && request.method === 'POST') {
+    if (user.role !== 'admin') return sendJson(response, 403, { error: 'Only Head / Admin can replace patient history.' });
+    const body = await jsonBody(request, 700000);
+    const importId = typeof body.importId === 'string' ? body.importId : '';
+    const startIndex = Number(body.startIndex);
+    const records = body.records;
+    if (!importId || !Number.isInteger(startIndex) || startIndex < 0 || !Array.isArray(records) || records.length < 1 || records.length > 100) {
+      return sendJson(response, 400, { error: 'Invalid patient history import chunk.' });
+    }
+    const session = await db.prepare(`SELECT expected_count FROM patient_history_import_sessions
+      WHERE id = ? AND created_by = ?`).get(importId, user.id);
+    if (!session) return sendJson(response, 404, { error: 'Patient history import session not found.' });
+    if (startIndex + records.length > Number(session.expected_count)) {
+      return sendJson(response, 400, { error: 'Import chunk exceeds the declared record count.' });
+    }
+    const currentCount = Number((await db.prepare(`SELECT COUNT(*) AS count FROM patient_history_import_staging
+      WHERE import_id = ?`).get(importId)).count);
+    if (startIndex > currentCount) return sendJson(response, 409, { error: 'Import chunks must be sent in order.' });
+    const normalizedRecords = records.map(validateImportedHistoryRecord);
+    await db.batch(normalizedRecords.map((record, index) => ({
+      sql: `INSERT OR IGNORE INTO patient_history_import_staging
+        (import_id, record_number, record_date, record_type, source_sheet, source_row,
+         patient_name, contact, membership_id, time_value, doctor, fields_json)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      args: [
+        importId, startIndex + index, record.recordDate, record.recordType, record.sourceSheet,
+        record.sourceRow, record.patientName, record.contact, record.membershipId, record.time,
+        record.doctor, record.fieldsJson
+      ]
+    })));
+    const stagedCount = Number((await db.prepare(`SELECT COUNT(*) AS count FROM patient_history_import_staging
+      WHERE import_id = ?`).get(importId)).count);
+    await db.prepare('UPDATE patient_history_import_sessions SET staged_count = ? WHERE id = ? AND created_by = ?')
+      .run(stagedCount, importId, user.id);
+    return sendJson(response, 200, { stagedCount, expectedCount: Number(session.expected_count) });
+  }
+
+  if (url.pathname === '/api/patient-history/import/cancel' && request.method === 'POST') {
+    if (user.role !== 'admin') return sendJson(response, 403, { error: 'Only Head / Admin can cancel patient history imports.' });
+    const body = await jsonBody(request, 2000);
+    const importId = typeof body.importId === 'string' ? body.importId : '';
+    if (!importId) return sendJson(response, 400, { error: 'Patient history import ID is required.' });
+    const result = await db.prepare('DELETE FROM patient_history_import_sessions WHERE id = ? AND created_by = ?')
+      .run(importId, user.id);
+    if (!result.changes) return sendJson(response, 404, { error: 'Patient history import session not found.' });
+    return sendJson(response, 200, { ok: true });
+  }
+
+  if (url.pathname === '/api/patient-history/import/complete' && request.method === 'POST') {
+    if (user.role !== 'admin') return sendJson(response, 403, { error: 'Only Head / Admin can replace patient history.' });
+    const body = await jsonBody(request, 2000);
+    const importId = typeof body.importId === 'string' ? body.importId : '';
+    if (!importId) return sendJson(response, 400, { error: 'Patient history import ID is required.' });
+    const session = await db.prepare(`SELECT source_filename, expected_count FROM patient_history_import_sessions
+      WHERE id = ? AND created_by = ?`).get(importId, user.id);
+    if (!session) return sendJson(response, 404, { error: 'Patient history import session not found.' });
+    const stagedCount = Number((await db.prepare(`SELECT COUNT(*) AS count FROM patient_history_import_staging
+      WHERE import_id = ?`).get(importId)).count);
+    if (stagedCount !== Number(session.expected_count)) {
+      return sendJson(response, 409, { error: `Expected ${session.expected_count} records but received ${stagedCount}.` });
+    }
+
+    let importedRange;
+    try {
+      await db.exec('BEGIN IMMEDIATE');
+      const currentSession = await db.prepare(`SELECT source_filename, expected_count FROM patient_history_import_sessions
+        WHERE id = ? AND created_by = ?`).get(importId, user.id);
+      const currentCount = Number((await db.prepare(`SELECT COUNT(*) AS count FROM patient_history_import_staging
+        WHERE import_id = ?`).get(importId)).count);
+      if (!currentSession || currentCount !== Number(currentSession.expected_count)) {
+        throw Object.assign(new Error('Import staging changed before replacement; no patient data was changed.'), { status: 409 });
+      }
+      const range = await db.prepare(`SELECT MIN(record_date) AS dateMin, MAX(record_date) AS dateMax
+        FROM patient_history_import_staging WHERE import_id = ?`).get(importId);
+      await backupPatientHistory(importId, currentSession.source_filename, user.id);
+      await clearActivePatientHistory();
+      await db.prepare(`INSERT INTO historical_patient_records
+        (id, record_date, record_type, source_sheet, source_row, patient_name, contact,
+         membership_id, time_value, doctor, fields_json)
+        SELECT ? || ':' || record_number, record_date, record_type, source_sheet, source_row,
+          patient_name, contact, membership_id, time_value, doctor, fields_json
+        FROM patient_history_import_staging WHERE import_id = ? ORDER BY record_number`)
+        .run(importId, importId);
+      const insertedCount = Number((await db.prepare(`SELECT COUNT(*) AS count FROM historical_patient_records`).get()).count);
+      if (insertedCount !== currentCount) {
+        throw new Error('Imported history count did not match the validated spreadsheet.');
+      }
+      await audit(user.id, 'patient_history_replaced', 'patient_history_import', importId, {
+        importedRecords: currentCount,
+        dateMin: range.dateMin || null,
+        dateMax: range.dateMax || null,
+        sourceFilename: currentSession.source_filename
+      });
+      await db.prepare('DELETE FROM patient_history_import_sessions WHERE id = ?').run(importId);
+      await db.exec('COMMIT');
+      importedRange = { ...range, recordCount: currentCount };
+    } catch (error) {
+      if (db.isTransaction) await db.exec('ROLLBACK');
+      throw error;
+    }
+    return sendJson(response, 200, importedRange);
   }
 
   if (url.pathname === '/api/dashboard' && request.method === 'GET') {
