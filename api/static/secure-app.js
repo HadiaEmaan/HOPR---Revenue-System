@@ -1533,10 +1533,23 @@ async function uploadPatientHistoryImport(file) {
   let importId = null;
   let completed = false;
   try {
-    const started = await api('/api/patient-history/import/start', {
+    const startImport = () => api('/api/patient-history/import/start', {
       method: 'POST',
       body: JSON.stringify({ expectedCount: payload.records.length, sourceFilename: file.name })
     });
+    let started;
+    try {
+      started = await startImport();
+    } catch (error) {
+      if (error.status !== 409) throw error;
+      const discardStaging = window.confirm('An unfinished import is already staged. Discard only its staged rows and start again? Existing patient records will not change unless the new import completes.');
+      if (!discardStaging) {
+        showToast('Import cancelled. Existing patient records were not changed.');
+        return;
+      }
+      await api('/api/patient-history/import/cancel-active', { method: 'POST', body: JSON.stringify({}) });
+      started = await startImport();
+    }
     importId = started.importId;
     let batch = [];
     let batchBytes = 0;

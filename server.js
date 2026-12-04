@@ -1800,6 +1800,33 @@ async function routeApi(request, response, url) {
     return sendJson(response, 200, { ok: true });
   }
 
+  if (url.pathname === '/api/patient-history/import/cancel-active' && request.method === 'POST') {
+    if (user.role !== 'admin') return sendJson(response, 403, { error: 'Only Head / Admin can cancel patient history imports.' });
+    try {
+      await db.exec('BEGIN IMMEDIATE');
+      const sessions = await db.prepare(`SELECT id, staged_count FROM patient_history_import_sessions
+        WHERE created_by = ? AND created_at >= datetime('now', '-1 day')`).all(user.id);
+      if (!sessions.length) {
+        await db.exec('COMMIT');
+        return sendJson(response, 404, { error: 'No unfinished patient history import was found.' });
+      }
+      for (const session of sessions) {
+        await db.prepare('DELETE FROM patient_history_import_staging WHERE import_id = ?').run(session.id);
+        await db.prepare('DELETE FROM patient_history_import_sessions WHERE id = ? AND created_by = ?')
+          .run(session.id, user.id);
+      }
+      await db.exec('COMMIT');
+      return sendJson(response, 200, {
+        ok: true,
+        discardedSessions: sessions.length,
+        discardedRecords: sessions.reduce((count, session) => count + Number(session.staged_count), 0)
+      });
+    } catch (error) {
+      if (db.isTransaction) await db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
   if (url.pathname === '/api/patient-history/import/complete' && request.method === 'POST') {
     if (user.role !== 'admin') return sendJson(response, 403, { error: 'Only Head / Admin can replace patient history.' });
     const body = await jsonBody(request, 2000);

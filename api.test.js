@@ -129,6 +129,31 @@ test('admin patient history import is staged, cancellable, backed up and date-fi
     method: 'POST', cookie, body: { importId: cancelledStart.body.importId }
   });
   assert.equal(cancelled.response.status, 200, JSON.stringify(cancelled.body));
+
+  const staleStart = await request('/api/patient-history/import/start', {
+    method: 'POST', cookie, body: { expectedCount: 1, sourceFilename: 'stale.json' }
+  });
+  assert.equal(staleStart.response.status, 201, JSON.stringify(staleStart.body));
+  const staleChunk = await request('/api/patient-history/import/chunk', {
+    method: 'POST', cookie,
+    body: { importId: staleStart.body.importId, startIndex: 0, records: [stagedRecord] }
+  });
+  assert.equal(staleChunk.response.status, 200, JSON.stringify(staleChunk.body));
+  const lockedStart = await request('/api/patient-history/import/start', {
+    method: 'POST', cookie, body: { expectedCount: 1, sourceFilename: 'retry.json' }
+  });
+  assert.equal(lockedStart.response.status, 409);
+  const cancelledActive = await request('/api/patient-history/import/cancel-active', {
+    method: 'POST', cookie, body: {}
+  });
+  assert.equal(cancelledActive.response.status, 200, JSON.stringify(cancelledActive.body));
+  assert.equal(cancelledActive.body.discardedSessions, 1);
+  assert.equal(cancelledActive.body.discardedRecords, 1);
+  const noActiveSession = await request('/api/patient-history/import/cancel-active', {
+    method: 'POST', cookie, body: {}
+  });
+  assert.equal(noActiveSession.response.status, 404);
+
   const unchangedDashboard = await request('/api/dashboard?date=2026-05-25', { cookie });
   assert.deepEqual(unchangedDashboard.body.historicalRecords.map(record => record.name), ['Old Patient']);
 
@@ -836,7 +861,7 @@ test('server enforces sessions, roles, doctor scope and audit masking', async t 
   assert.equal(indexPage.status, 200);
   assert.equal(indexPage.headers.get('cache-control'), 'no-cache');
   const indexPageSource = await indexPage.text();
-  assert.match(indexPageSource, /secure-app\.js\?v=patient-history-import-20261204a/, 'the latest patient history and dashboard date picker code should load as a fresh client bundle');
+  assert.match(indexPageSource, /secure-app\.js\?v=patient-history-import-recovery-20261204b/, 'the latest patient history import recovery code should load as a fresh client bundle');
   assert.match(indexPageSource, /id="packageSelection" name="packageSelection"/, 'check-in should capture explicit package purchases');
   assert.match(indexPageSource, /name="packagePurchaseDate" type="date"/, 'package purchases should record their purchase date');
   assert.match(indexPageSource, /id="appointmentIdField" hidden>Appointment ID<input name="appointmentIdPreview" readonly placeholder="Generated after saving"/, 'appointment IDs should stay automatically generated');
