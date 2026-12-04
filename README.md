@@ -88,9 +88,9 @@ In the Admin **Patients** workspace, **Delete options (by Appointment ID)** lets
 
 Run the API tests with `npm test` from the `PMS` folder, or `npm --prefix PMS test` from the workspace root.
 
-For local data clearing
+For local data clearing, stop the PMS server, then run `node .\clear-data.js` from the `PMS` folder and type `CLEAR` at the prompt. It permanently removes all non-account tables, all login sessions, and generated assessment PDFs; all staff/admin accounts and the schema version are kept. Restart PMS with `npm start`.
 
-Stop the PMS server, then run `node .\clear-data.js` from the `PMS` folder and type `CLEAR` at the prompt. This permanently removes local clinic records, billing, audit history, sessions, and any legacy generated assessment PDFs; all existing login accounts are kept. Restart PMS with `npm start`. This utility only clears the local SQLite-compatible file; it does not clear a Turso database.
+For the live Turso database, an authenticated Admin can send `POST /api/admin/clear-data` with JSON body `{"confirmation":"CLEAR ALL DATA"}`. This permanently clears every non-account table and all sessions; all login accounts are kept, but staff must sign in again. The endpoint does not create a backup.
 
 npm start
 
@@ -126,7 +126,7 @@ If an earlier upload was interrupted, retrying the import offers to discard only
 
 ## Clearing clinic data
 
-To permanently remove all records from a local SQLite-compatible database while keeping the single admin account, stop the PMS server and run `node clear-data.js` from the `PMS` folder. The script prompts for the exact word `CLEAR`; it creates no backup, removes clinic records, audit history, all sessions and login throttles, and any legacy generated assessment PDFs, and clears appointment numbering. It refuses to run if the database does not contain exactly one admin account. It does not operate on a Turso database. Set `PMS_DB_PATH` in the same environment when the application uses a non-default local database.
+To permanently remove all records from a local SQLite-compatible database while preserving every staff/admin account, stop the PMS server and run `node clear-data.js` from the `PMS` folder. The script prompts for the exact word `CLEAR`; it creates no backup, removes clinic records, historical imports and backups, audit history, all sessions and login throttles, generated assessment PDFs, and clears appointment numbering. It refuses to run if no admin account exists. Set `PMS_DB_PATH` in the same environment when the application uses a non-default local database.
 
 ## Security and deployment boundary
 

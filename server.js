@@ -9,6 +9,7 @@ const { pathToFileURL } = require('node:url');
 const { createClient } = require('@libsql/client');
 const { PDFDocument, StandardFonts, rgb } = require('pdf-lib');
 const { parsePatientWorkbook } = require('./patient-history-import');
+const { clearClinicTables } = require('./clear-clinic-tables');
 
 const gymkhanaPackages = Object.freeze({
   single: { label: 'Single session', sessions: 1, patientFeePaisa: 150000, clinicSharePaisa: 110000, clubSharePaisa: 40000 },
@@ -1868,6 +1869,22 @@ async function routeApi(request, response, url) {
     return sendJson(response, 200, { user: { id: user.id, email: user.email, name: user.name, role: user.role, roleLabel: labels[user.role] } });
   }
   if (!user) return sendJson(response, 401, { error: 'Authentication required.' });
+
+  if (url.pathname === '/api/admin/clear-data' && request.method === 'POST') {
+    if (user.role !== 'admin') return sendJson(response, 403, { error: 'Only Head / Admin can clear clinic data.' });
+    const body = await jsonBody(request, 1000);
+    if (body.confirmation !== 'CLEAR ALL DATA') {
+      return sendJson(response, 400, { error: 'Type CLEAR ALL DATA to confirm this permanent deletion.' });
+    }
+    const result = await clearClinicTables(db);
+    console.info('[pms-clinic-data-cleared]', {
+      accountCount: result.accountsPreserved,
+      deletedRows: Object.values(result.counts).reduce((total, count) => total + count, 0)
+    });
+    return sendJson(response, 200, { ok: true, ...result }, {
+      'Set-Cookie': `${cookieName}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0${process.env.NODE_ENV === 'production' ? '; Secure' : ''}`
+    });
+  }
 
   if (url.pathname === '/api/change-password' && request.method === 'POST') {
     if (user.role !== 'admin') return sendJson(response, 403, { error: 'Only Head / Admin can change passwords.' });

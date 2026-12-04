@@ -5,24 +5,9 @@ const path = require('node:path');
 const readline = require('node:readline/promises');
 const { stdin, stdout } = require('node:process');
 const { DatabaseSync } = require('node:sqlite');
+const { clearClinicTables } = require('./clear-clinic-tables');
 
-const dataTables = [
-  'invoices',
-  'patient_assessments',
-  'payments',
-  'appointment_references',
-  'clinical_notes',
-  'patient_packages',
-  'appointments',
-  'patients',
-  'expenses',
-  'clinic_tasks',
-  'compliance_checks',
-  'inventory_items',
-  'audit_log'
-];
-
-function clearClinicData(databasePath, { deleteGeneratedFiles = true } = {}) {
+async function clearClinicData(databasePath, { deleteGeneratedFiles = true } = {}) {
   const resolvedDatabasePath = path.resolve(databasePath);
   if (!fs.existsSync(resolvedDatabasePath)) {
     throw new Error(`Database not found: ${resolvedDatabasePath}`);
@@ -32,21 +17,10 @@ function clearClinicData(databasePath, { deleteGeneratedFiles = true } = {}) {
     : [];
 
   const database = new DatabaseSync(resolvedDatabasePath);
+  let result;
   try {
-    database.exec('PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE;');
-    const admins = database.prepare("SELECT id FROM users WHERE role = 'admin'").all();
-    if (admins.length !== 1) {
-      throw new Error(`Expected exactly one admin account; found ${admins.length}. No data was cleared.`);
-    }
-
-    const existingTables = new Set(database.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map(row => row.name));
-    for (const table of dataTables) {
-      if (existingTables.has(table)) database.exec(`DELETE FROM "${table}"`);
-    }
-    if (existingTables.has('sessions')) database.exec('DELETE FROM sessions');
-    if (existingTables.has('login_failures')) database.exec('DELETE FROM login_failures');
-    database.prepare("DELETE FROM sqlite_sequence WHERE name = 'appointment_references'").run();
-    database.exec('COMMIT');
+    database.exec('PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
+    result = await clearClinicTables(database);
   } catch (error) {
     if (database.isTransaction) database.exec('ROLLBACK');
     throw error;
@@ -55,6 +29,7 @@ function clearClinicData(databasePath, { deleteGeneratedFiles = true } = {}) {
   }
 
   for (const pdfPath of assessmentPdfPaths) fs.unlinkSync(pdfPath);
+  return result;
 }
 
 function getGeneratedAssessmentPdfPaths(directoryPath) {
@@ -88,7 +63,7 @@ async function main() {
     return;
   }
 
-  clearClinicData(databasePath);
+  await clearClinicData(databasePath);
   console.log('Clinic data cleared. All accounts were preserved.');
 }
 
