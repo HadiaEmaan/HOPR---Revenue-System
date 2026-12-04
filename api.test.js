@@ -308,6 +308,7 @@ test('Vercel-bundled static assets stay in sync with root assets', () => {
     'index.html',
     'styles.css',
     'secure-app.js',
+    'trans.png',
     'hopr.jpeg',
     'gymkhana.png',
     'invoice.png',
@@ -350,6 +351,8 @@ test('API adapter resolves route paths when req.url is only /api/index', () => {
       { url: '/api/index', method: 'GET', headers: { referer: 'https://hopr.example/api/setup-status' } },
       { url: '/api/index', method: 'POST', headers: {} },
       { url: '/api/index', method: 'POST', headers: { referer: 'https://hopr.example/api/users' } },
+      { url: '/api/index', method: 'POST', headers: { 'x-pms-path': '/api/logout' } },
+      { url: '/api/dashboard', method: 'POST', headers: { 'x-pms-path': '/api/logout' } },
       { url: '/api/index?view=Patients', method: 'GET', headers: {} },
       { url: '/api/index?date=2026-11-29&mode=day', method: 'GET', headers: {} },
       { url: '/api/index', method: 'GET', headers: { cookie: 'hopr_session=present' } },
@@ -376,6 +379,8 @@ test('API adapter resolves route paths when req.url is only /api/index', () => {
       '/api/setup-status',
       '/api/login',
       '/api/login',
+      '/api/logout',
+      '/api/dashboard',
       '/api/workspace',
       '/api/dashboard',
       '/api/session',
@@ -429,6 +434,10 @@ test('static pages remain available when database initialization fails', async t
   const page = await fetch(baseUrl);
   assert.equal(page.status, 200);
   assert.match(await page.text(), /HOPR/);
+  const favicon = await fetch(`${baseUrl}/trans.png`);
+  assert.equal(favicon.status, 200);
+  assert.match(favicon.headers.get('content-type'), /image\/png/);
+  assert.deepEqual(Buffer.from(await favicon.arrayBuffer()), fs.readFileSync(path.join(__dirname, 'trans.png')));
   const apiResponse = await fetch(`${baseUrl}/api/setup-status`);
   assert.equal(apiResponse.status, 500);
   assert.match(serverError, /\[pms-request-error\]/);
@@ -664,6 +673,13 @@ test('server handler reconstructs rewritten setup-status and login routes', asyn
     assert.equal(headerLoginResponse.status, 401, `${header} should route to login`);
     assert.equal((await headerLoginResponse.json()).error, 'Email or password is incorrect.', `${header} should not hit authentication fallback`);
   }
+  const headerLogoutResponse = await fetch(`${baseUrl}/api/index`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-pms-path': '/api/logout' },
+    body: '{}'
+  });
+  assert.equal(headerLogoutResponse.status, 200);
+  assert.equal((await headerLogoutResponse.json()).ok, true);
 });
 
 test('server enforces sessions, roles, doctor scope and audit masking', async t => {

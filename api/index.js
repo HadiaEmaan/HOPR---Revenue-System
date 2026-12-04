@@ -131,7 +131,8 @@ function resolveRequestPath(request, url = new URL(request.url || '/', `http://$
     apiPathFromSource(firstString(headers['x-invoke-path'])),
     pathFromRouteMatches(firstString(headers['x-now-route-matches'])),
     request.method === 'GET' ? apiPathFromReferer(firstString(headers.referer)) : null,
-    url.pathname
+    url.pathname,
+    apiPathFromSource(firstString(headers['x-pms-path']))
   ];
   return candidates.map(value => value instanceof URL ? value : parseApiPath(value)).find(Boolean)
     || (() => {
@@ -189,6 +190,7 @@ const handler = (request, response) => {
       headers: {
         matched: safePathSource(matchedPath),
         invoke: safePathSource(invokePath),
+        pmsPath: safePathSource(firstString(headers['x-pms-path'])),
         vercelUrl: firstString(headers['x-vercel-deployment-url']) || null,
         referer: safePathSource(apiPathFromReferer(firstString(headers.referer))?.pathname),
         hasVercelForwardedFor: Boolean(headers['x-vercel-forwarded-for']),

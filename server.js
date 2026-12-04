@@ -22,6 +22,7 @@ const bundledStaticFiles = new Map([
   ['index.html', require.resolve('./api/static/index.html')],
   ['styles.css', require.resolve('./api/static/styles.css')],
   ['secure-app.js', require.resolve('./api/static/secure-app.js')],
+  ['trans.png', require.resolve('./api/static/trans.png')],
   ['hopr.jpeg', require.resolve('./api/static/hopr.jpeg')],
   ['gymkhana.png', require.resolve('./api/static/gymkhana.png')],
   ['invoice.png', require.resolve('./api/static/invoice.png')],
@@ -3402,7 +3403,8 @@ async function handler(request, response) {
       apiPathFromSource(firstHeaderString(headers['x-invoke-path'])),
       apiPathFromRouteMatches(firstHeaderString(headers['x-now-route-matches'])),
       request.method === 'GET' ? apiPathFromReferer(firstHeaderString(headers.referer)) : null,
-      url.pathname
+      url.pathname,
+      apiPathFromSource(firstHeaderString(headers['x-pms-path']))
     ].map(value => value instanceof URL ? value : parseApiPathCandidate(value)).find(Boolean);
     if (!targetPath) {
       const fallbackPath = fallbackPathForRequest(request, url);
@@ -3447,6 +3449,7 @@ async function handler(request, response) {
         headers: {
           matched: safePathSource(firstHeaderString(headers['x-matched-path'])),
           invoke: safePathSource(firstHeaderString(headers['x-invoke-path'])),
+          pmsPath: safePathSource(firstHeaderString(headers['x-pms-path'])),
           vercelUrl: firstHeaderString(headers['x-vercel-deployment-url']) || null,
           referer: safePathSource(apiPathFromReferer(firstHeaderString(headers.referer))?.pathname),
           hasVercelForwardedFor: Boolean(headers['x-vercel-forwarded-for']),

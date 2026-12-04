@@ -36,7 +36,7 @@ function profileNameFor(user) {
 }
 
 async function api(url, options = {}) {
-  const response = await fetch(url, { credentials: 'same-origin', ...options, headers: { ...(options.body ? { 'Content-Type': 'application/json' } : {}), ...options.headers } });
+  const response = await fetch(url, { credentials: 'same-origin', ...options, headers: { ...(options.body ? { 'Content-Type': 'application/json' } : {}), 'x-pms-path': url, ...options.headers } });
   const payload = await response.json().catch(() => ({}));
   if (!response.ok) throw Object.assign(new Error(payload.error || `Request failed (${response.status})`), { status: response.status });
   return payload;
@@ -1793,7 +1793,10 @@ $('#setupForm').addEventListener('submit', async event => {
 });
 
 $('#signoutButton').addEventListener('click', async () => {
-  try { await api('/api/logout', { method: 'POST', body: '{}' }); } finally { setAuthenticated(null); }
+  try { await api('/api/logout', { method: 'POST', body: '{}' }); }
+  catch (error) {
+    if (error.status !== 401) displayError('#loginError', 'Could not confirm sign-out with the server. Please sign in again.');
+  } finally { setAuthenticated(null); }
 });
 
 $('#changePasswordButton').addEventListener('click', () => {
