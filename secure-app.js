@@ -14,6 +14,7 @@ let currentWorkspace = null;
 let currentClinicalRecordsMonth = '';
 let selectedScheduleDate = null;
 let scheduleMode = 'day';
+let includeUndatedHistory = false;
 let toastTimer;
 let refreshTimer;
 const $ = selector => document.querySelector(selector);
@@ -184,11 +185,14 @@ function renderVisits(data) {
       : '';
     return `<div class="appointment-row"><span class="appointment-time">${text(timeLabel)}</span><div class="patient-main"><span class="avatar">${text(initialsFor(visit.name))}</span><div class="patient-info"><b>${text(visit.name)}</b><small>${text(visit.visit)} · ${text(detail)}${text(appointmentReference)}</small></div></div><div class="appointment-meta"><span class="status ${statusClass(visit.status)}">${text(statusLabel(visit.status))}</span><small>${currentUser.role === 'doctor' ? '' : text(visit.doctor)}</small>${doctorActions}</div></div>`;
   }).join('');
-  const historyMarkup = historicalRecords.map(record => {
+  const renderHistoricalRecord = record => {
     const fields = Object.entries(record.fields || {}).map(([name, value]) => `<div class="historical-record-field"><b>${text(name)}</b><span>${text(value || '-')}</span></div>`).join('');
     const recordType = record.recordType === 'monthly-summary' ? 'Monthly summary' : 'Spreadsheet history';
     return `<article class="historical-record"><header class="historical-record-heading"><div><b>${text(record.name || '-')}</b><small>${text(record.date || '-')} · ${text(record.time || '-')} · Doctor: ${text(record.doctor || '-')}</small></div><span class="historical-record-type">${text(recordType)}</span></header><div class="historical-record-fields">${fields}</div><footer class="historical-record-source">${text(record.sourceSheet)} · Row ${text(record.sourceRow)}</footer></article>`;
-  }).join('');
+  };
+  const datedHistory = historicalRecords.filter(record => record.date).map(renderHistoricalRecord).join('');
+  const undatedRecords = historicalRecords.filter(record => !record.date);
+  const historyMarkup = `${datedHistory}${undatedRecords.length ? `<div class="historical-records-divider">Undated spreadsheet history</div>${undatedRecords.map(renderHistoricalRecord).join('')}` : ''}`;
   $('#appointmentList').innerHTML = `${visitMarkup}${historyMarkup}${visitMarkup || historyMarkup ? '' : '<div class="empty-state">No patient records are available for this date.</div>'}`;
 }
 
@@ -250,7 +254,7 @@ function renderDashboard(data) {
   $('#headingActions').innerHTML = currentUser.role === 'manager'
     ? '<button class="button primary-button" id="newVisitButton">＋ &nbsp; Patient check-in</button>'
     : currentUser.role === 'admin'
-      ? '<button class="button secondary-button" id="importPatientHistoryButton">Import history</button><button class="button secondary-button" id="newUserButton">＋ &nbsp; Add staff</button><button class="button primary-button" id="newVisitButton">＋ &nbsp; New appointment</button>'
+      ? `${data.historyRestoreBackup?.available ? '<button class="button secondary-button" id="restorePatientHistoryButton">Restore pre-import history</button>' : ''}<button class="button secondary-button" id="importPatientHistoryButton">Import history (.xlsx)</button><button class="button secondary-button" id="newUserButton">＋ &nbsp; Add staff</button><button class="button primary-button" id="newVisitButton">＋ &nbsp; New appointment</button>`
       : currentUser.role === 'doctor'
           ? '<button class="button primary-button" id="newVisitButton">＋ &nbsp; Add session note</button>'
           : '';
@@ -261,6 +265,9 @@ function renderDashboard(data) {
   renderSummary(data);
   $('#scheduleDateLabel').textContent = scheduleLabel(data.schedule);
   $('#scheduleDatePicker').value = data.schedule.selectedDate;
+  $('#scheduleUndatedControl').hidden = !['admin', 'manager'].includes(currentUser.role) || Number(data.undatedHistoryCount) < 1;
+  $('#undatedHistoryCount').textContent = String(data.undatedHistoryCount || 0);
+  $('#includeUndatedHistory').checked = includeUndatedHistory;
   $('#previousSchedule').setAttribute('aria-label', data.schedule.mode === 'week' ? 'Previous week' : 'Previous day');
   $('#nextSchedule').setAttribute('aria-label', data.schedule.mode === 'week' ? 'Next week' : 'Next day');
   $('#dayViewButton').classList.toggle('selected', data.schedule.mode === 'day');
@@ -273,6 +280,7 @@ function renderDashboard(data) {
   });
   $('#newUserButton')?.addEventListener('click', createStaffAccount);
   $('#importPatientHistoryButton')?.addEventListener('click', () => $('#patientHistoryImportFile').click());
+  $('#restorePatientHistoryButton')?.addEventListener('click', restorePatientHistory);
   $('#appointmentList').querySelectorAll('[data-action="complete-appointment"]').forEach(button => button.addEventListener('click', () => markAppointmentComplete(button.dataset.id)));
   populateDoctors(data.doctors || []);
 }
@@ -1491,6 +1499,7 @@ async function loadDashboard() {
   try {
     selectedScheduleDate ||= clinicToday();
     const query = new URLSearchParams({ date: selectedScheduleDate, mode: scheduleMode });
+    if (includeUndatedHistory) query.set('includeUndated', 'true');
     const data = await api(`/api/dashboard?${query}`);
     dashboardData = data;
     selectedScheduleDate = data.schedule.selectedDate;
@@ -1511,35 +1520,18 @@ async function loadDashboard() {
 }
 
 async function uploadPatientHistoryImport(file) {
-  let payload;
-  try {
-    payload = JSON.parse(await file.text());
-  } catch {
-    throw new Error('The selected file is not valid patient-history import JSON.');
-  }
-  if (payload?.formatVersion !== 1 || !Array.isArray(payload.records) || payload.records.length < 1 || payload.records.length > 20000) {
-    throw new Error('The selected file does not contain a supported patient-history import.');
-  }
-  const summary = payload.summary || {};
-  const dateRange = summary.dateMin && summary.dateMax ? `${summary.dateMin} to ${summary.dateMax}` : 'some undated records';
-  const confirmed = window.confirm(
-    `Replace existing patient and appointment history with ${payload.records.length} spreadsheet rows (${dateRange})? Existing clinical notes, payments, invoices, assessments and packages will be archived. Staff accounts and clinic settings will remain.`
-  );
-  if (!confirmed) {
-    showToast('Import cancelled. No database records were changed.');
-    return;
-  }
-
+  if (!/\.xlsx$/i.test(file.name)) throw new Error('Choose the original .xlsx workbook.');
+  if (!file.size || file.size > 20 * 1024 * 1024) throw new Error('Choose an XLSX workbook smaller than 20 MB.');
   let importId = null;
   let completed = false;
   try {
-    const startImport = () => api('/api/patient-history/import/start', {
+    const startUpload = () => api('/api/patient-history/import/xlsx/start', {
       method: 'POST',
-      body: JSON.stringify({ expectedCount: payload.records.length, sourceFilename: file.name })
+      body: JSON.stringify({ expectedBytes: file.size, sourceFilename: file.name })
     });
     let started;
     try {
-      started = await startImport();
+      started = await startUpload();
     } catch (error) {
       if (error.status !== 409) throw error;
       const discardStaging = window.confirm('An unfinished import is already staged. Discard only its staged rows and start again? Existing patient records will not change unless the new import completes.');
@@ -1548,9 +1540,45 @@ async function uploadPatientHistoryImport(file) {
         return;
       }
       await api('/api/patient-history/import/cancel-active', { method: 'POST', body: JSON.stringify({}) });
-      started = await startImport();
+      started = await startUpload();
     }
     importId = started.importId;
+    if (!Number.isInteger(started.chunkSize) || started.chunkSize < 1) throw new Error('The server returned an invalid XLSX upload size.');
+    const chunkCount = Math.ceil(file.size / started.chunkSize);
+    for (let chunkNumber = 0; chunkNumber < chunkCount; chunkNumber += 1) {
+      const start = chunkNumber * started.chunkSize;
+      const chunk = file.slice(start, Math.min(file.size, start + started.chunkSize));
+      await api(`/api/patient-history/import/xlsx/chunk?importId=${encodeURIComponent(importId)}&chunk=${chunkNumber}`, {
+        method: 'POST',
+        body: chunk,
+        headers: { 'Content-Type': 'application/octet-stream' }
+      });
+      if ((chunkNumber + 1) % 5 === 0 || chunkNumber + 1 === chunkCount) {
+        showToast(`Uploading workbook: ${Math.round((chunkNumber + 1) * 100 / chunkCount)}%`);
+      }
+    }
+    const payload = await api('/api/patient-history/import/xlsx/prepare', {
+      method: 'POST',
+      body: JSON.stringify({ importId })
+    });
+    if (payload?.formatVersion !== 1 || !Array.isArray(payload.records) || payload.records.length < 1 || payload.records.length > 20000) {
+      throw new Error('The workbook does not contain a supported patient-history import.');
+    }
+    const summary = payload.summary || {};
+    const dateRange = summary.dateMin && summary.dateMax ? `${summary.dateMin} to ${summary.dateMax}` : 'undated records';
+    const undatedMessage = summary.undatedRecords ? ` This includes ${summary.undatedRecords} undated rows, available separately from date-filtered records.` : '';
+    const confirmed = window.confirm(
+      `The workbook contains ${payload.records.length} history rows (${dateRange}).${undatedMessage} Replace existing patient history? The current records, clinical notes, payments, invoices, assessments and packages will be backed up first. Staff accounts and clinic settings remain.`
+    );
+    if (!confirmed) {
+      await api('/api/patient-history/import/cancel', {
+        method: 'POST',
+        body: JSON.stringify({ importId })
+      });
+      importId = null;
+      showToast('Import cancelled. No database records were changed.');
+      return;
+    }
     let batch = [];
     let batchBytes = 0;
     let startIndex = 0;
@@ -1595,6 +1623,28 @@ async function uploadPatientHistoryImport(file) {
       }
     }
     throw error;
+  }
+}
+
+async function restorePatientHistory() {
+  const backup = dashboardData?.historyRestoreBackup?.backup;
+  if (!backup) return;
+  const confirmed = window.confirm(
+    `Restore the patient history that existed before importing "${backup.sourceFilename}"? This replaces the current imported history with the backed-up patients, visits, notes, payments, invoices and assessments. Staff accounts and clinic settings remain.`
+  );
+  if (!confirmed) return;
+  try {
+    const result = await api('/api/patient-history/import/restore', {
+      method: 'POST',
+      body: JSON.stringify({})
+    });
+    selectedScheduleDate = result.dateMin || clinicToday();
+    scheduleMode = 'day';
+    includeUndatedHistory = false;
+    await loadDashboard();
+    showToast(`Restored ${result.restoredRecords} previous history rows.`);
+  } catch (error) {
+    showToast(error.message);
   }
 }
 
@@ -1891,6 +1941,10 @@ $('#scheduleDatePicker').addEventListener('change', () => {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(selectedDate)) return;
   selectedScheduleDate = selectedDate;
   scheduleMode = 'day';
+  loadDashboard();
+});
+$('#includeUndatedHistory').addEventListener('change', event => {
+  includeUndatedHistory = event.currentTarget.checked;
   loadDashboard();
 });
 $('#nextSchedule').addEventListener('click', () => {

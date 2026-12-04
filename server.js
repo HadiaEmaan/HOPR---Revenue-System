@@ -8,6 +8,7 @@ const { AsyncLocalStorage } = require('node:async_hooks');
 const { pathToFileURL } = require('node:url');
 const { createClient } = require('@libsql/client');
 const { PDFDocument, StandardFonts, rgb } = require('pdf-lib');
+const { parsePatientWorkbook } = require('./patient-history-import');
 
 const gymkhanaPackages = Object.freeze({
   single: { label: 'Single session', sessions: 1, patientFeePaisa: 150000, clinicSharePaisa: 110000, clubSharePaisa: 40000 },
@@ -205,7 +206,9 @@ const db = {
   }
 };
 
-const schemaVersion = 7;
+const schemaVersion = 8;
+let lastHistoryImportCleanupAt = 0;
+let historyImportCleanupPromise = null;
 
 async function initializeSchema() {
 if (!tursoDatabaseUrl && !process.env.VERCEL) fs.mkdirSync(path.dirname(dbPath), { recursive: true });
@@ -292,6 +295,19 @@ await db.exec(`
     doctor TEXT NOT NULL,
     fields_json TEXT NOT NULL,
     PRIMARY KEY (import_id, record_number)
+  );
+  CREATE TABLE IF NOT EXISTS patient_history_import_file_uploads (
+    import_id TEXT PRIMARY KEY REFERENCES patient_history_import_sessions(id) ON DELETE CASCADE,
+    expected_bytes INTEGER NOT NULL CHECK (expected_bytes BETWEEN 1 AND 20971520),
+    received_bytes INTEGER NOT NULL DEFAULT 0 CHECK (received_bytes >= 0),
+    next_chunk INTEGER NOT NULL DEFAULT 0 CHECK (next_chunk >= 0),
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+  CREATE TABLE IF NOT EXISTS patient_history_import_file_chunks (
+    import_id TEXT NOT NULL REFERENCES patient_history_import_sessions(id) ON DELETE CASCADE,
+    chunk_number INTEGER NOT NULL CHECK (chunk_number >= 0),
+    chunk_data BLOB NOT NULL,
+    PRIMARY KEY (import_id, chunk_number)
   );
   CREATE TABLE IF NOT EXISTS patient_history_import_backups (
     id TEXT PRIMARY KEY,
@@ -974,6 +990,42 @@ function jsonBody(request, maxBytes = 12000) {
   });
 }
 
+function binaryBody(request, maxBytes) {
+  if (Buffer.isBuffer(request.body)) {
+    if (request.body.length > maxBytes) return Promise.reject(Object.assign(new Error('Request body too large'), { status: 413 }));
+    return Promise.resolve(request.body);
+  }
+  if (request.body instanceof Uint8Array) {
+    if (request.body.byteLength > maxBytes) return Promise.reject(Object.assign(new Error('Request body too large'), { status: 413 }));
+    return Promise.resolve(Buffer.from(request.body));
+  }
+  if (request.body !== undefined) {
+    return Promise.reject(Object.assign(new Error('Expected a binary XLSX upload chunk.'), { status: 400 }));
+  }
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let length = 0;
+    let settled = false;
+    request.on('data', chunk => {
+      if (settled) return;
+      length += chunk.length;
+      if (length > maxBytes) {
+        settled = true;
+        reject(Object.assign(new Error('Request body too large'), { status: 413 }));
+        request.resume();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    request.on('end', () => {
+      if (!settled) resolve(Buffer.concat(chunks, length));
+    });
+    request.on('error', error => {
+      if (!settled) reject(error);
+    });
+  });
+}
+
 function importText(value, fieldName, maxLength = 500) {
   if (typeof value !== 'string') throw Object.assign(new Error(`Invalid ${fieldName} in import data.`), { status: 400 });
   const normalized = value.trim() || '-';
@@ -1076,6 +1128,143 @@ async function clearActivePatientHistory() {
   await db.prepare("DELETE FROM audit_log WHERE entity_type IN ('patient','appointment')").run();
 }
 
+const patientHistoryRestoreTables = [
+  'patients',
+  'patient_packages',
+  'appointments',
+  'appointment_references',
+  'payments',
+  'invoices',
+  'patient_assessments',
+  'clinical_notes',
+  'historical_patient_records',
+  'audit_log'
+];
+
+async function inspectPatientHistoryRestore() {
+  const replacement = await db.prepare(`SELECT entity_id, details_json
+    FROM audit_log
+    WHERE action = 'patient_history_replaced' AND entity_type = 'patient_history_import'
+    ORDER BY rowid DESC LIMIT 1`).get();
+  if (!replacement?.entity_id) return { available: false };
+
+  const backup = await db.prepare(`SELECT id, source_filename AS sourceFilename, record_count AS recordCount,
+    created_at AS createdAt FROM patient_history_import_backups WHERE id = ?`).get(replacement.entity_id);
+  if (!backup) return { available: false };
+  const restored = await db.prepare(`SELECT id FROM audit_log
+    WHERE action = 'patient_history_backup_restored'
+      AND entity_type = 'patient_history_import_backup' AND entity_id = ? LIMIT 1`).get(backup.id);
+  if (restored) return { available: false };
+
+  let importDetails;
+  try {
+    importDetails = JSON.parse(replacement.details_json || '{}');
+  } catch {
+    return { available: false };
+  }
+  const expectedHistoryCount = Number(importDetails.importedRecords);
+  if (!Number.isInteger(expectedHistoryCount) || expectedHistoryCount < 1) return { available: false };
+  const activeHistoryCount = Number((await db.prepare('SELECT COUNT(*) AS count FROM historical_patient_records').get()).count);
+  if (activeHistoryCount !== expectedHistoryCount) return { available: false };
+  const importedIdCount = Number((await db.prepare(`SELECT COUNT(*) AS count FROM historical_patient_records
+    WHERE id LIKE ?`).get(`${replacement.entity_id}:%`)).count);
+  if (importedIdCount !== expectedHistoryCount) return { available: false };
+  for (const table of patientHistoryRestoreTables.filter(name => name !== 'historical_patient_records' && name !== 'audit_log')) {
+    const count = Number((await db.prepare(`SELECT COUNT(*) AS count FROM "${table}"`).get()).count);
+    if (count > 0) return { available: false };
+  }
+  const backupRows = Number((await db.prepare(`SELECT COUNT(*) AS count
+    FROM patient_history_import_backup_rows WHERE backup_id = ?`).get(backup.id)).count);
+  if (backupRows !== Number(backup.recordCount)) return { available: false };
+  return { available: true, backup };
+}
+
+async function cleanupExpiredPatientHistoryImports() {
+  if (historyImportCleanupPromise) return historyImportCleanupPromise;
+  if (Date.now() - lastHistoryImportCleanupAt < 5 * 60 * 1000) return;
+  historyImportCleanupPromise = (async () => {
+    await db.exec('BEGIN IMMEDIATE');
+    try {
+      const expiredSessions = await db.prepare(`SELECT id FROM patient_history_import_sessions
+        WHERE created_at < datetime('now', '-1 day')`).all();
+      for (const session of expiredSessions) {
+        await db.prepare('DELETE FROM patient_history_import_file_chunks WHERE import_id = ?').run(session.id);
+        await db.prepare('DELETE FROM patient_history_import_file_uploads WHERE import_id = ?').run(session.id);
+        await db.prepare('DELETE FROM patient_history_import_staging WHERE import_id = ?').run(session.id);
+      }
+      await db.prepare("DELETE FROM patient_history_import_sessions WHERE created_at < datetime('now', '-1 day')").run();
+      await db.exec('COMMIT');
+      lastHistoryImportCleanupAt = Date.now();
+    } catch (error) {
+      if (db.isTransaction) await db.exec('ROLLBACK');
+      throw error;
+    }
+  })();
+  try {
+    await historyImportCleanupPromise;
+  } finally {
+    historyImportCleanupPromise = null;
+  }
+}
+
+async function restorePatientHistoryBackup(userId) {
+  await db.exec('BEGIN IMMEDIATE');
+  try {
+    const inspection = await inspectPatientHistoryRestore();
+    if (!inspection.available) {
+      throw Object.assign(new Error('The previous history backup cannot be restored safely. No patient data was changed.'), { status: 409 });
+    }
+
+    await clearActivePatientHistory();
+    const restoredCounts = {};
+    for (const tableName of patientHistoryRestoreTables) {
+      const columns = await db.prepare(`PRAGMA table_info("${tableName}")`).all();
+      const rows = await db.prepare(`SELECT record_json FROM patient_history_import_backup_rows
+        WHERE backup_id = ? AND table_name = ? ORDER BY rowid`).all(inspection.backup.id, tableName);
+      if (!rows.length) {
+        restoredCounts[tableName] = 0;
+        continue;
+      }
+      const columnNames = columns.map(column => column.name);
+      const insertSql = `INSERT INTO "${tableName}" (${columnNames.map(name => `"${name.replace(/"/g, '""')}"`).join(', ')})
+        VALUES (${columnNames.map(() => '?').join(', ')})`;
+      for (let offset = 0; offset < rows.length; offset += 100) {
+        const statements = rows.slice(offset, offset + 100).map(row => {
+          let record;
+          try {
+            record = JSON.parse(row.record_json);
+          } catch {
+            throw Object.assign(new Error('The previous history backup contains an invalid row. No patient data was changed.'), { status: 409 });
+          }
+          return {
+            sql: insertSql,
+            args: columnNames.map(name => Object.prototype.hasOwnProperty.call(record, name) ? record[name] : null)
+          };
+        });
+        await db.batch(statements);
+      }
+      restoredCounts[tableName] = rows.length;
+    }
+    await audit(userId, 'patient_history_backup_restored', 'patient_history_import_backup', inspection.backup.id, {
+      sourceFilename: inspection.backup.sourceFilename,
+      restoredHistoryRecords: restoredCounts.historical_patient_records
+    });
+    const restoredDateRange = await db.prepare(`SELECT MIN(record_date) AS dateMin, MAX(record_date) AS dateMax
+      FROM historical_patient_records`).get();
+    await db.exec('COMMIT');
+    return {
+      sourceFilename: inspection.backup.sourceFilename,
+      restoredRecords: restoredCounts.historical_patient_records,
+      restoredBackupRows: Number(inspection.backup.recordCount),
+      dateMin: restoredDateRange.dateMin,
+      dateMax: restoredDateRange.dateMax
+    };
+  } catch (error) {
+    if (db.isTransaction) await db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
 function assertSameOrigin(request) {
   const origin = request.headers.origin;
   if (!origin) return;
@@ -1126,7 +1315,7 @@ function weekRange(value) {
   return { startDate, endDate: shiftIsoDate(startDate, 6) };
 }
 
-async function dashboard(user, selectedDate, mode) {
+async function dashboard(user, selectedDate, mode, includeUndated = false) {
   const today = todayString();
   const range = mode === 'week' ? weekRange(selectedDate) : { startDate: selectedDate, endDate: selectedDate };
   const schedule = { mode, selectedDate, ...range };
@@ -1156,18 +1345,22 @@ async function dashboard(user, selectedDate, mode) {
     ORDER BY a.appointment_date, a.appointment_time LIMIT 500
   `).all(...params);
   const canSeeImportedHistory = ['admin', 'manager'].includes(user.role);
+  const includeUndatedHistory = canSeeImportedHistory && includeUndated;
   const historicalRecords = canSeeImportedHistory
     ? (await db.prepare(`SELECT id, record_date AS date, record_type AS recordType, source_sheet AS sourceSheet,
         source_row AS sourceRow, patient_name AS name, contact, membership_id AS membershipId,
         time_value AS time, doctor, fields_json AS fieldsJson
       FROM historical_patient_records
-      WHERE record_date BETWEEN ? AND ? OR record_date IS NULL
+      WHERE record_date BETWEEN ? AND ?${includeUndatedHistory ? ' OR record_date IS NULL' : ''}
       ORDER BY record_date IS NULL, record_date, time_value, source_sheet, source_row
       LIMIT 1500`).all(range.startDate, range.endDate)).map(record => ({
       ...record,
       fields: JSON.parse(record.fieldsJson)
     }))
     : [];
+  const undatedHistoryCount = canSeeImportedHistory
+    ? Number((await db.prepare('SELECT COUNT(*) AS count FROM historical_patient_records WHERE record_date IS NULL').get()).count)
+    : 0;
   const importedVisitCount = canSeeImportedHistory
     ? Number((await db.prepare(`SELECT COUNT(*) AS count FROM historical_patient_records
       WHERE record_date BETWEEN ? AND ?`).get(range.startDate, range.endDate)).count)
@@ -1200,6 +1393,8 @@ async function dashboard(user, selectedDate, mode) {
     metrics: { visitsToday: visits.length + importedVisitCount, waiting: waiting.length, revenuePaisa: revenue, staffOnDuty: countUsers, visitsMonth: monthlyCount },
     visits,
     historicalRecords,
+    undatedHistoryCount,
+    historyRestoreBackup: user.role === 'admin' ? await inspectPatientHistoryRestore() : null,
     assignedPatients,
     queue,
     doctors
@@ -1579,6 +1774,7 @@ function contentSecurityHeaders() {
 
 async function routeApi(request, response, url) {
   if (['POST', 'PATCH', 'DELETE'].includes(request.method)) assertSameOrigin(request);
+  await cleanupExpiredPatientHistoryImports();
 
   if (url.pathname === '/api/setup-status' && request.method === 'GET') {
     const adminExists = Boolean(await db.prepare("SELECT id FROM users WHERE role = 'admin' LIMIT 1").get());
@@ -1722,6 +1918,160 @@ async function routeApi(request, response, url) {
     return sendJson(response, 200, { ok: true });
   }
 
+  if (url.pathname === '/api/patient-history/import/xlsx/start' && request.method === 'POST') {
+    if (user.role !== 'admin') return sendJson(response, 403, { error: 'Only Head / Admin can replace patient history.' });
+    const body = await jsonBody(request, 3000);
+    const expectedBytes = Number(body.expectedBytes);
+    if (!Number.isInteger(expectedBytes) || expectedBytes < 1 || expectedBytes > 20 * 1024 * 1024) {
+      return sendJson(response, 400, { error: 'Choose an XLSX workbook smaller than 20 MB.' });
+    }
+    const rawFilename = typeof body.sourceFilename === 'string' ? body.sourceFilename : '';
+    const sourceFilename = path.basename(rawFilename.replace(/\\/g, '/')).slice(0, 160);
+    if (!/\.xlsx$/i.test(sourceFilename)) return sendJson(response, 400, { error: 'Choose an .xlsx workbook.' });
+    const importId = makeId('history_import');
+    try {
+      await db.exec('BEGIN IMMEDIATE');
+      const expiredSessions = await db.prepare(`SELECT id FROM patient_history_import_sessions
+        WHERE created_at < datetime('now', '-1 day')`).all();
+      for (const session of expiredSessions) {
+        await db.prepare('DELETE FROM patient_history_import_file_chunks WHERE import_id = ?').run(session.id);
+        await db.prepare('DELETE FROM patient_history_import_file_uploads WHERE import_id = ?').run(session.id);
+        await db.prepare('DELETE FROM patient_history_import_staging WHERE import_id = ?').run(session.id);
+      }
+      await db.prepare("DELETE FROM patient_history_import_sessions WHERE created_at < datetime('now', '-1 day')").run();
+      const activeImport = await db.prepare(`SELECT id FROM patient_history_import_sessions
+        WHERE created_by = ? AND created_at >= datetime('now', '-1 day') LIMIT 1`).get(user.id);
+      if (activeImport) {
+        await db.exec('ROLLBACK');
+        return sendJson(response, 409, { error: 'A patient history import is already in progress.' });
+      }
+      await db.prepare(`INSERT INTO patient_history_import_sessions
+        (id, source_filename, expected_count, created_by) VALUES (?, ?, 1, ?)`)
+        .run(importId, sourceFilename, user.id);
+      await db.prepare(`INSERT INTO patient_history_import_file_uploads
+        (import_id, expected_bytes) VALUES (?, ?)`).run(importId, expectedBytes);
+      await db.exec('COMMIT');
+    } catch (error) {
+      if (db.isTransaction) await db.exec('ROLLBACK');
+      throw error;
+    }
+    return sendJson(response, 201, { importId, chunkSize: 512 * 1024 });
+  }
+
+  if (url.pathname === '/api/patient-history/import/xlsx/chunk' && request.method === 'POST') {
+    if (user.role !== 'admin') return sendJson(response, 403, { error: 'Only Head / Admin can replace patient history.' });
+    if (!String(request.headers['content-type'] || '').toLowerCase().startsWith('application/octet-stream')) {
+      return sendJson(response, 415, { error: 'XLSX upload chunks must use application/octet-stream.' });
+    }
+    const importId = url.searchParams.get('importId') || '';
+    const chunkNumber = Number(url.searchParams.get('chunk'));
+    if (!importId || !Number.isInteger(chunkNumber) || chunkNumber < 0) {
+      return sendJson(response, 400, { error: 'Invalid XLSX upload chunk.' });
+    }
+    const chunk = await binaryBody(request, 512 * 1024);
+    if (!chunk.length) return sendJson(response, 400, { error: 'XLSX upload chunks cannot be empty.' });
+    try {
+      await db.exec('BEGIN IMMEDIATE');
+      const upload = await db.prepare(`SELECT u.expected_bytes AS expectedBytes, u.received_bytes AS receivedBytes,
+        u.next_chunk AS nextChunk FROM patient_history_import_file_uploads u
+        JOIN patient_history_import_sessions s ON s.id = u.import_id
+        WHERE u.import_id = ? AND s.created_by = ?`).get(importId, user.id);
+      if (!upload) {
+        await db.exec('ROLLBACK');
+        return sendJson(response, 404, { error: 'XLSX upload session not found.' });
+      }
+      if (chunkNumber !== Number(upload.nextChunk)) {
+        await db.exec('ROLLBACK');
+        return sendJson(response, 409, { error: 'XLSX upload chunks must be sent in order.' });
+      }
+      if (Number(upload.receivedBytes) + chunk.length > Number(upload.expectedBytes)) {
+        await db.exec('ROLLBACK');
+        return sendJson(response, 400, { error: 'XLSX upload exceeds its declared file size.' });
+      }
+      await db.prepare(`INSERT INTO patient_history_import_file_chunks
+        (import_id, chunk_number, chunk_data) VALUES (?, ?, ?)`).run(importId, chunkNumber, chunk);
+      const receivedBytes = Number(upload.receivedBytes) + chunk.length;
+      await db.prepare(`UPDATE patient_history_import_file_uploads
+        SET received_bytes = ?, next_chunk = next_chunk + 1 WHERE import_id = ?`)
+        .run(receivedBytes, importId);
+      await db.exec('COMMIT');
+      return sendJson(response, 200, { receivedBytes, expectedBytes: Number(upload.expectedBytes) });
+    } catch (error) {
+      if (db.isTransaction) await db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  if (url.pathname === '/api/patient-history/import/xlsx/prepare' && request.method === 'POST') {
+    if (user.role !== 'admin') return sendJson(response, 403, { error: 'Only Head / Admin can replace patient history.' });
+    const body = await jsonBody(request, 2000);
+    const importId = typeof body.importId === 'string' ? body.importId : '';
+    if (!importId) return sendJson(response, 400, { error: 'XLSX upload ID is required.' });
+    const session = await db.prepare(`SELECT s.source_filename AS sourceFilename, u.expected_bytes AS expectedBytes,
+      u.received_bytes AS receivedBytes, u.next_chunk AS nextChunk
+      FROM patient_history_import_sessions s
+      JOIN patient_history_import_file_uploads u ON u.import_id = s.id
+      WHERE s.id = ? AND s.created_by = ?`).get(importId, user.id);
+    if (!session) return sendJson(response, 404, { error: 'XLSX upload session not found.' });
+    const chunks = await db.prepare(`SELECT chunk_data AS chunkData FROM patient_history_import_file_chunks
+      WHERE import_id = ? ORDER BY chunk_number`).all(importId);
+    if (Number(session.receivedBytes) !== Number(session.expectedBytes) || chunks.length !== Number(session.nextChunk)) {
+      return sendJson(response, 409, { error: 'The XLSX workbook upload is incomplete.' });
+    }
+    const workbookBytes = Buffer.concat(chunks.map(row => Buffer.from(row.chunkData)));
+    if (workbookBytes.length !== Number(session.expectedBytes)) {
+      return sendJson(response, 409, { error: 'The XLSX workbook upload is incomplete.' });
+    }
+    let payload;
+    try {
+      payload = await parsePatientWorkbook(workbookBytes, session.sourceFilename);
+      if (payload.records.length < 1 || payload.records.length > 20000) {
+        throw Object.assign(new Error('The workbook must contain between 1 and 20,000 patient-history rows.'), { status: 400 });
+      }
+      payload.records.forEach(validateImportedHistoryRecord);
+      if (Buffer.byteLength(JSON.stringify(payload)) > 4 * 1024 * 1024) {
+        throw Object.assign(new Error('The workbook expands to too much import data for a safe upload.'), { status: 400 });
+      }
+    } catch (error) {
+      await db.exec('BEGIN IMMEDIATE');
+      try {
+        await db.prepare('DELETE FROM patient_history_import_file_chunks WHERE import_id = ?').run(importId);
+        await db.prepare('DELETE FROM patient_history_import_file_uploads WHERE import_id = ?').run(importId);
+        await db.prepare('DELETE FROM patient_history_import_sessions WHERE id = ? AND created_by = ?').run(importId, user.id);
+        await db.exec('COMMIT');
+      } catch (cleanupError) {
+        if (db.isTransaction) await db.exec('ROLLBACK');
+        throw cleanupError;
+      }
+      if (error.status === 400) throw error;
+      throw Object.assign(new Error('Could not read the selected .xlsx workbook. Please choose the original Excel file.'), { status: 400 });
+    }
+    try {
+      await db.exec('BEGIN IMMEDIATE');
+      const currentSession = await db.prepare(`SELECT id FROM patient_history_import_sessions
+        WHERE id = ? AND created_by = ?`).get(importId, user.id);
+      if (!currentSession) {
+        await db.exec('ROLLBACK');
+        return sendJson(response, 404, { error: 'XLSX upload session not found.' });
+      }
+      await db.prepare('UPDATE patient_history_import_sessions SET expected_count = ? WHERE id = ?')
+        .run(payload.records.length, importId);
+      await db.prepare('DELETE FROM patient_history_import_file_chunks WHERE import_id = ?').run(importId);
+      await db.prepare('DELETE FROM patient_history_import_file_uploads WHERE import_id = ?').run(importId);
+      await db.exec('COMMIT');
+    } catch (error) {
+      if (db.isTransaction) await db.exec('ROLLBACK');
+      throw error;
+    }
+    return sendJson(response, 200, payload);
+  }
+
+  if (url.pathname === '/api/patient-history/import/restore' && request.method === 'POST') {
+    if (user.role !== 'admin') return sendJson(response, 403, { error: 'Only Head / Admin can restore patient history.' });
+    const result = await restorePatientHistoryBackup(user.id);
+    return sendJson(response, 200, result);
+  }
+
   if (url.pathname === '/api/patient-history/import/start' && request.method === 'POST') {
     if (user.role !== 'admin') return sendJson(response, 403, { error: 'Only Head / Admin can replace patient history.' });
     const body = await jsonBody(request, 3000);
@@ -1734,6 +2084,13 @@ async function routeApi(request, response, url) {
     const importId = makeId('history_import');
     try {
       await db.exec('BEGIN IMMEDIATE');
+      const expiredSessions = await db.prepare(`SELECT id FROM patient_history_import_sessions
+        WHERE created_at < datetime('now', '-1 day')`).all();
+      for (const session of expiredSessions) {
+        await db.prepare('DELETE FROM patient_history_import_file_chunks WHERE import_id = ?').run(session.id);
+        await db.prepare('DELETE FROM patient_history_import_file_uploads WHERE import_id = ?').run(session.id);
+        await db.prepare('DELETE FROM patient_history_import_staging WHERE import_id = ?').run(session.id);
+      }
       await db.prepare("DELETE FROM patient_history_import_sessions WHERE created_at < datetime('now', '-1 day')").run();
       const activeImport = await db.prepare(`SELECT id FROM patient_history_import_sessions
         WHERE created_by = ? AND created_at >= datetime('now', '-1 day') LIMIT 1`).get(user.id);
@@ -1794,6 +2151,11 @@ async function routeApi(request, response, url) {
     const body = await jsonBody(request, 2000);
     const importId = typeof body.importId === 'string' ? body.importId : '';
     if (!importId) return sendJson(response, 400, { error: 'Patient history import ID is required.' });
+    const session = await db.prepare('SELECT id FROM patient_history_import_sessions WHERE id = ? AND created_by = ?')
+      .get(importId, user.id);
+    if (!session) return sendJson(response, 404, { error: 'Patient history import session not found.' });
+    await db.prepare('DELETE FROM patient_history_import_file_chunks WHERE import_id = ?').run(importId);
+    await db.prepare('DELETE FROM patient_history_import_file_uploads WHERE import_id = ?').run(importId);
     const result = await db.prepare('DELETE FROM patient_history_import_sessions WHERE id = ? AND created_by = ?')
       .run(importId, user.id);
     if (!result.changes) return sendJson(response, 404, { error: 'Patient history import session not found.' });
@@ -1811,6 +2173,8 @@ async function routeApi(request, response, url) {
         return sendJson(response, 404, { error: 'No unfinished patient history import was found.' });
       }
       for (const session of sessions) {
+        await db.prepare('DELETE FROM patient_history_import_file_chunks WHERE import_id = ?').run(session.id);
+        await db.prepare('DELETE FROM patient_history_import_file_uploads WHERE import_id = ?').run(session.id);
         await db.prepare('DELETE FROM patient_history_import_staging WHERE import_id = ?').run(session.id);
         await db.prepare('DELETE FROM patient_history_import_sessions WHERE id = ? AND created_by = ?')
           .run(session.id, user.id);
@@ -1886,7 +2250,7 @@ async function routeApi(request, response, url) {
     const requestedDate = url.searchParams.get('date');
     const selectedDate = isIsoDate(requestedDate) ? requestedDate : todayString();
     const mode = url.searchParams.get('mode') === 'week' ? 'week' : 'day';
-    return sendJson(response, 200, await dashboard(user, selectedDate, mode));
+    return sendJson(response, 200, await dashboard(user, selectedDate, mode, url.searchParams.get('includeUndated') === 'true'));
   }
 
   if (url.pathname === '/api/footfall/monthly-export' && request.method === 'GET') {

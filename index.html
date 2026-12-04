@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#062a4d">
   <title>HOPR Clinic Desk | PMS</title>
+  <link rel="icon" type="image/jpeg" href="/hopr.jpeg">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@600;700;800&display=swap" rel="stylesheet">
@@ -79,6 +80,7 @@
           <article class="panel schedule-panel" id="primaryPanel">
             <div class="panel-heading"><div><p class="eyebrow">YOUR CLINIC, AT A GLANCE</p><h2 id="primaryTitle">Today’s appointments</h2></div><button class="text-button" id="viewAllButton">View schedule <span></span></button></div>
             <div class="schedule-toolbar"><div class="date-control"><button id="previousSchedule" type="button" aria-label="Previous day">‹</button><b id="scheduleDateLabel">Today</b><button id="nextSchedule" type="button" aria-label="Next day">›</button></div><label class="schedule-date-input">Go to date<input id="scheduleDatePicker" type="date" aria-label="Choose schedule date"></label><div class="view-toggle" role="group" aria-label="Schedule range"><button id="dayViewButton" class="selected" type="button" aria-pressed="true">Day</button><button id="weekViewButton" type="button" aria-pressed="false">Week</button></div></div>
+            <label class="schedule-undated-control" id="scheduleUndatedControl" hidden><input id="includeUndatedHistory" type="checkbox"><span>Show undated spreadsheet rows (<b id="undatedHistoryCount">0</b>)</span></label>
             <div class="appointment-list" id="appointmentList"></div>
           </article>
 
@@ -112,7 +114,7 @@
     </main>
   </div>
 
-  <input id="patientHistoryImportFile" type="file" accept=".json,application/json" hidden>
+  <input id="patientHistoryImportFile" type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" hidden>
   <dialog class="modal" id="checkinModal" aria-labelledby="modalTitle">
     <form id="checkinForm" method="dialog">
       <div class="modal-header"><div><p class="eyebrow">FRONT DESK</p><h2 id="modalTitle">Register a patient</h2></div><button class="icon-button" type="button" id="closeModal" aria-label="Close form">×</button></div>
@@ -186,6 +188,6 @@
     </form>
   </dialog>
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="secure-app.js?v=patient-history-import-recovery-20261204b"></script>
+  <script src="secure-app.js?v=patient-history-xlsx-restore-20261204c"></script>
 </body>
 </html>

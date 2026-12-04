@@ -83,6 +83,14 @@ test('admin patient history import is staged, cancellable, backed up and date-fi
     });
     return { response, body: await response.json() };
   };
+  const rawRequest = async (route, { body, cookie }) => {
+    const response = await fetch(`${baseUrl}${route}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream', ...(cookie ? { Cookie: cookie } : {}) },
+      body
+    });
+    return { response, body: await response.json() };
+  };
   const password = crypto.randomBytes(24).toString('base64url');
   const setup = await request('/api/setup', {
     method: 'POST',
@@ -93,6 +101,7 @@ test('admin patient history import is staged, cancellable, backed up and date-fi
 
   const existingDb = new DatabaseSync(databasePath);
   try {
+    const adminId = existingDb.prepare("SELECT id FROM users WHERE role = 'admin' LIMIT 1").get().id;
     existingDb.prepare(`INSERT INTO historical_patient_records
       (id, record_date, record_type, source_sheet, source_row, patient_name, contact,
        membership_id, time_value, doctor, fields_json)
@@ -100,6 +109,45 @@ test('admin patient history import is staged, cancellable, backed up and date-fi
       'old:1', '2026-05-25', 'daily', 'Old sheet', 2, 'Old Patient', '-', '-', '-', '-',
       JSON.stringify({ Patient: 'Old Patient', Doctor: '-' })
     );
+    existingDb.prepare(`INSERT INTO historical_patient_records
+      (id, record_date, record_type, source_sheet, source_row, patient_name, contact,
+       membership_id, time_value, doctor, fields_json)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+      'old:undated', null, 'daily', 'Undated sheet', 3, 'Undated Patient', '-', '-', '-', '-',
+      JSON.stringify({ Patient: 'Undated Patient', Doctor: '-' })
+    );
+    existingDb.prepare(`INSERT INTO patients (id, name, phone, membership_id, created_by)
+      VALUES (?, ?, ?, ?, ?)`).run('old-patient', 'Backup Patient', '03000000000', 'backup-member', adminId);
+    existingDb.prepare(`INSERT INTO patient_packages
+      (id, patient_id, package_type, purchase_date, sessions_total, patient_fee_paisa,
+       clinic_share_paisa, club_share_paisa, recorded_by)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+      'old-package', 'old-patient', 'five', '2026-05-01', 5, 650000, 490000, 160000, adminId
+    );
+    existingDb.prepare(`INSERT INTO appointments
+      (id, patient_id, doctor_id, appointment_date, appointment_time, package_id, visit_type, created_by)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(
+      'old-appointment', 'old-patient', adminId, '2026-05-25', '10:00', 'old-package', 'New patient', adminId
+    );
+    existingDb.prepare('INSERT INTO appointment_references (appointment_id) VALUES (?)').run('old-appointment');
+    existingDb.prepare(`INSERT INTO payments
+      (id, appointment_id, amount_paisa, payment_mode, recorded_by)
+      VALUES (?, ?, ?, ?, ?)`).run('old-payment', 'old-appointment', 650000, 'Cash', adminId);
+    existingDb.prepare(`INSERT INTO invoices
+      (appointment_id, invoice_date, line_items_json, subtotal_paisa, advance_paisa, updated_by)
+      VALUES (?, ?, ?, ?, ?, ?)`).run('old-appointment', '2026-05-25', '[]', 650000, 650000, adminId);
+    existingDb.prepare(`INSERT INTO patient_assessments
+      (appointment_id, assessment_json, updated_by)
+      VALUES (?, ?, ?)`).run('old-appointment', '{}', adminId);
+    existingDb.prepare(`INSERT INTO clinical_notes
+      (id, patient_id, doctor_id, appointment_id, note)
+      VALUES (?, ?, ?, ?, ?)`).run('old-note', 'old-patient', adminId, 'old-appointment', 'Previous session note');
+    existingDb.prepare(`INSERT INTO audit_log
+      (id, actor_id, action, entity_type, entity_id)
+      VALUES (?, ?, ?, ?, ?)`).run('old-patient-audit', adminId, 'test', 'patient', 'old-patient');
+    existingDb.prepare(`INSERT INTO audit_log
+      (id, actor_id, action, entity_type, entity_id)
+      VALUES (?, ?, ?, ?, ?)`).run('old-appointment-audit', adminId, 'test', 'appointment', 'old-appointment');
   } finally {
     existingDb.close();
   }
@@ -156,30 +204,100 @@ test('admin patient history import is staged, cancellable, backed up and date-fi
 
   const unchangedDashboard = await request('/api/dashboard?date=2026-05-25', { cookie });
   assert.deepEqual(unchangedDashboard.body.historicalRecords.map(record => record.name), ['Old Patient']);
+  const dashboardWithUndated = await request('/api/dashboard?date=2026-05-25&includeUndated=true', { cookie });
+  assert.deepEqual(dashboardWithUndated.body.historicalRecords.map(record => record.name), ['Old Patient', 'Undated Patient']);
+  assert.equal(dashboardWithUndated.body.undatedHistoryCount, 1);
 
-  const started = await request('/api/patient-history/import/start', {
-    method: 'POST', cookie, body: { expectedCount: 1, sourceFilename: 'Patient Record.xlsx' }
+  const workbook = new ExcelJS.Workbook();
+  const workbookSheet = workbook.addWorksheet('25 May');
+  workbookSheet.addRow(['Patient Name', 'Date', 'Membership No', 'Doctor', 'Notes']);
+  workbookSheet.addRow(['New Patient', '25th May, 2025', '', '', 'Paid']);
+  workbookSheet.addRow(['Second Patient', 'Evening', '', '', 'Follow-up']);
+  const workbookBytes = Buffer.from(await workbook.xlsx.writeBuffer());
+  const started = await request('/api/patient-history/import/xlsx/start', {
+    method: 'POST', cookie, body: { expectedBytes: workbookBytes.length, sourceFilename: 'Patient Record.xlsx' }
   });
   assert.equal(started.response.status, 201, JSON.stringify(started.body));
+  const splitAt = Math.ceil(workbookBytes.length / 2);
+  const outOfOrder = await rawRequest(`/api/patient-history/import/xlsx/chunk?importId=${encodeURIComponent(started.body.importId)}&chunk=1`, {
+    cookie, body: workbookBytes.subarray(splitAt)
+  });
+  assert.equal(outOfOrder.response.status, 409);
+  const firstFileChunk = await rawRequest(`/api/patient-history/import/xlsx/chunk?importId=${encodeURIComponent(started.body.importId)}&chunk=0`, {
+    cookie, body: workbookBytes.subarray(0, splitAt)
+  });
+  assert.equal(firstFileChunk.response.status, 200, JSON.stringify(firstFileChunk.body));
+  const secondFileChunk = await rawRequest(`/api/patient-history/import/xlsx/chunk?importId=${encodeURIComponent(started.body.importId)}&chunk=1`, {
+    cookie, body: workbookBytes.subarray(splitAt)
+  });
+  assert.equal(secondFileChunk.response.status, 200, JSON.stringify(secondFileChunk.body));
+  const prepared = await request('/api/patient-history/import/xlsx/prepare', {
+    method: 'POST', cookie, body: { importId: started.body.importId }
+  });
+  assert.equal(prepared.response.status, 200, JSON.stringify(prepared.body));
+  assert.equal(prepared.body.records.length, 2);
+  assert.equal(prepared.body.records[0].recordDate, '2026-05-25');
+  assert.equal(prepared.body.summary.undatedRecords, 0);
+  assert.equal(prepared.body.records[0].membershipId, '-');
+  assert.equal(prepared.body.records[0].doctor, '-');
   const chunk = await request('/api/patient-history/import/chunk', {
-    method: 'POST', cookie, body: { importId: started.body.importId, startIndex: 0, records: [stagedRecord] }
+    method: 'POST', cookie, body: { importId: started.body.importId, startIndex: 0, records: prepared.body.records }
   });
   assert.equal(chunk.response.status, 200, JSON.stringify(chunk.body));
   const complete = await request('/api/patient-history/import/complete', {
     method: 'POST', cookie, body: { importId: started.body.importId }
   });
   assert.equal(complete.response.status, 200, JSON.stringify(complete.body));
-  assert.equal(complete.body.recordCount, 1);
+  assert.equal(complete.body.recordCount, 2);
   const dashboard = await request('/api/dashboard?date=2026-05-25', { cookie });
-  assert.deepEqual(dashboard.body.historicalRecords.map(record => record.name), ['New Patient']);
+  assert.deepEqual(dashboard.body.historicalRecords.map(record => record.name), ['New Patient', 'Second Patient']);
+  assert.equal(dashboard.body.historyRestoreBackup.available, true);
+
+  const restoreGuardDb = new DatabaseSync(databasePath);
+  let insertedPatientId;
+  try {
+    const adminId = restoreGuardDb.prepare("SELECT id FROM users WHERE role = 'admin' LIMIT 1").get().id;
+    insertedPatientId = 'restore-guard-patient';
+    restoreGuardDb.prepare(`INSERT INTO patients (id, name, phone, created_by)
+      VALUES (?, ?, ?, ?)`).run(insertedPatientId, 'Restore Guard', '-', adminId);
+  } finally {
+    restoreGuardDb.close();
+  }
+  const guardedRestore = await request('/api/patient-history/import/restore', {
+    method: 'POST', cookie, body: {}
+  });
+  assert.equal(guardedRestore.response.status, 409);
+  const removeGuardDb = new DatabaseSync(databasePath);
+  try {
+    removeGuardDb.prepare('DELETE FROM patients WHERE id = ?').run(insertedPatientId);
+  } finally {
+    removeGuardDb.close();
+  }
+  const restored = await request('/api/patient-history/import/restore', {
+    method: 'POST', cookie, body: {}
+  });
+  assert.equal(restored.response.status, 200, JSON.stringify(restored.body));
+  assert.equal(restored.body.restoredRecords, 2);
+  const restoredDashboard = await request('/api/dashboard?date=2026-05-25&includeUndated=true', { cookie });
+  assert.deepEqual(restoredDashboard.body.historicalRecords.map(record => record.name), ['Old Patient', 'Undated Patient']);
+  assert.equal(restoredDashboard.body.historyRestoreBackup.available, false);
+  const repeatedRestore = await request('/api/patient-history/import/restore', {
+    method: 'POST', cookie, body: {}
+  });
+  assert.equal(repeatedRestore.response.status, 409);
   assert.equal((await request('/api/session', { cookie })).response.status, 200);
 
   const backupDb = new DatabaseSync(databasePath);
   try {
     const backup = backupDb.prepare('SELECT record_count FROM patient_history_import_backups ORDER BY created_at DESC LIMIT 1').get();
-    assert.equal(Number(backup.record_count), 1);
+    assert.ok(Number(backup.record_count) >= 12);
     assert.equal(Number(backupDb.prepare(`SELECT COUNT(*) AS count FROM patient_history_import_backup_rows
       WHERE table_name = 'historical_patient_records' AND record_json LIKE '%Old Patient%'`).get().count), 1);
+    for (const tableName of ['patients', 'patient_packages', 'appointments', 'appointment_references', 'payments', 'invoices', 'patient_assessments', 'clinical_notes']) {
+      assert.equal(Number(backupDb.prepare(`SELECT COUNT(*) AS count FROM "${tableName}"`).get().count), 1, `${tableName} should be restored`);
+    }
+    assert.equal(Number(backupDb.prepare(`SELECT COUNT(*) AS count FROM audit_log
+      WHERE id IN ('old-patient-audit', 'old-appointment-audit')`).get().count), 2);
   } finally {
     backupDb.close();
   }
@@ -861,7 +979,7 @@ test('server enforces sessions, roles, doctor scope and audit masking', async t 
   assert.equal(indexPage.status, 200);
   assert.equal(indexPage.headers.get('cache-control'), 'no-cache');
   const indexPageSource = await indexPage.text();
-  assert.match(indexPageSource, /secure-app\.js\?v=patient-history-import-recovery-20261204b/, 'the latest patient history import recovery code should load as a fresh client bundle');
+  assert.match(indexPageSource, /secure-app\.js\?v=patient-history-xlsx-restore-20261204c/, 'the latest patient history import and restore code should load as a fresh client bundle');
   assert.match(indexPageSource, /id="packageSelection" name="packageSelection"/, 'check-in should capture explicit package purchases');
   assert.match(indexPageSource, /name="packagePurchaseDate" type="date"/, 'package purchases should record their purchase date');
   assert.match(indexPageSource, /id="appointmentIdField" hidden>Appointment ID<input name="appointmentIdPreview" readonly placeholder="Generated after saving"/, 'appointment IDs should stay automatically generated');

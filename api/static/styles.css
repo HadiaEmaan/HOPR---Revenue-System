@@ -42,6 +42,10 @@
 .schedule-toolbar{gap:10px;flex-wrap:wrap}
 .schedule-date-input{display:flex;align-items:center;gap:7px;color:#71838b;font-size:9px}
 .schedule-date-input input{max-width:138px;height:29px;padding:0 7px;border:1px solid var(--line);border-radius:4px;background:#fff;color:var(--navy);font-size:9px}
+.schedule-undated-control{display:flex;align-items:center;gap:7px;padding:10px 0;color:#71838b;font-size:10px}
+.schedule-undated-control input{accent-color:var(--navy)}
+.schedule-undated-control b{color:var(--navy)}
+.historical-records-divider{padding:12px 0 2px;color:#71838b;font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.08em}
 .historical-record{padding:12px 0;border-bottom:1px solid #edf1f2}
 .historical-record:last-child{border-bottom:0}
 .historical-record-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}
