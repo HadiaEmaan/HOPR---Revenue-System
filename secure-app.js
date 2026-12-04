@@ -76,6 +76,7 @@ function syncRegistrationMode() {
   const form = $('#checkinForm');
   const appointmentOnly = form.elements.registrationMode.value === 'appointment';
   $('#sessionsPrescribedField').hidden = !['admin', 'manager'].includes(currentUser?.role);
+  $('#packageSelectionField').hidden = appointmentOnly || !['admin', 'manager'].includes(currentUser?.role);
   const membershipField = $('#membershipField');
   membershipField.hidden = appointmentOnly;
   $('#appointmentIdField').hidden = !appointmentOnly;
@@ -85,6 +86,16 @@ function syncRegistrationMode() {
   form.elements.membershipId.required = !appointmentOnly;
   $('#appointmentOnlyNotice').hidden = !appointmentOnly;
   if (appointmentOnly) resetMemberLookup();
+  syncPackageSelection();
+}
+
+function syncPackageSelection() {
+  const form = $('#checkinForm');
+  const isNewPackage = form.elements.packageSelection.value.startsWith('new:');
+  $('#packagePurchaseDateField').hidden = !isNewPackage;
+  if (isNewPackage && !form.elements.packagePurchaseDate.dataset.edited) {
+    form.elements.packagePurchaseDate.value = form.elements.date.value;
+  }
 }
 
 function renderNavigation() {
@@ -128,6 +139,17 @@ function statusLabel(status) { return status === 'In session' ? 'In progress' : 
 
 function clinicToday() {
   return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Karachi' }).format(new Date());
+}
+
+function previousClosedMonth() {
+  const date = new Date(`${clinicToday()}T12:00:00.000Z`);
+  date.setUTCDate(1);
+  date.setUTCMonth(date.getUTCMonth() - 1);
+  return `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, '0')}`;
+}
+
+function isClosedMonth(month) {
+  return /^\d{4}-(0[1-9]|1[0-2])$/.test(month) && month < clinicToday().slice(0, 7);
 }
 
 function shiftScheduleDate(date, days) {
@@ -366,7 +388,7 @@ function renderWorkspaceCell(view, row, key) {
     if (row.invoiceSubtotalPaisa === null || row.invoiceSubtotalPaisa === undefined) {
       return `<span class="patient-invoice-summary">No invoice${row.paymentStatus ? `<small>${text(row.paymentStatus)}</small>` : ''}</span>`;
     }
-    return `<span class="patient-invoice-summary">Total: Rs ${invoiceAmount(row.invoiceSubtotalPaisa)}<small>Paid: Rs ${invoiceAmount(row.amountPaidPaisa)}</small><small>Balance: Rs ${invoiceAmount(row.invoiceBalancePaisa)} · ${text(row.paymentStatus || 'Unpaid')}</small></span>`;
+    return `<span class="patient-invoice-summary">Total: Rs ${invoiceAmount(row.invoiceSubtotalPaisa)}<small>Advance: Rs ${invoiceAmount(row.amountPaidPaisa)}</small><small>Balance: Rs ${invoiceAmount(row.invoiceBalancePaisa)} · ${text(row.paymentStatus || 'Unpaid')}</small></span>`;
   }
   if (view === 'Patients' && ['notes', 'additionalNotes'].includes(key) && ['admin', 'manager'].includes(currentUser.role)) {
     const additional = key === 'additionalNotes';
@@ -538,7 +560,7 @@ async function updatePatientHrDetails(control) {
 
 function workspaceActions(view) {
   const actions = [];
-  if (view === 'Footfall' && currentUser.role === 'gymkhana') actions.push(`<label class="footfall-month-picker">Month <input id="footfallMonthPicker" type="month" value="${clinicToday().slice(0, 7)}"></label><button class="button secondary-button" data-action="open-footfall-records">All records</button>`);
+  if (view === 'Footfall' && currentUser.role === 'gymkhana') actions.push(`<label class="footfall-month-picker">Month <input id="footfallMonthPicker" type="month" value="${previousClosedMonth()}"></label><button class="button secondary-button" id="downloadFootfallReport" data-action="download-footfall-report">Download Excel</button><button class="button secondary-button" data-action="open-footfall-records">All records</button>`);
   if (['Appointments', 'My appointments', 'Live queue'].includes(view) && ['admin', 'manager'].includes(currentUser.role)) actions.push('<button class="button primary-button" data-action="new-appointment">＋ &nbsp; New appointment</button>');
   if (view === 'Staff & shifts') actions.push('<button class="button primary-button" data-action="add-staff">＋ &nbsp; Add staff</button>');
   if (view === 'Daily tasks') actions.push('<button class="button primary-button" data-action="add-task">＋ &nbsp; Add task</button>');
@@ -568,6 +590,22 @@ function showFootfallRecordModal(title, rows) {
   });
   dialog.addEventListener('close', () => dialog.remove(), { once: true });
   dialog.showModal();
+}
+
+async function downloadMonthlyFootfallReport(month) {
+  const response = await fetch(`/api/footfall/monthly-export?month=${encodeURIComponent(month)}`);
+  if (!response.ok) {
+    const result = await response.json();
+    throw new Error(result.error || 'Could not download the monthly report.');
+  }
+  const objectUrl = URL.createObjectURL(await response.blob());
+  const link = document.createElement('a');
+  link.href = objectUrl;
+  link.download = `hopr-gymkhana-${month}.xlsx`;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
 }
 
 function showPatientFullRecord(record) {
@@ -639,7 +677,7 @@ function showInvoiceEditor(data) {
         <label>Contact number<input value="${text(appointment.patientPhone || '—')}" readonly></label>
       </div>
       <div class="invoice-items-heading"><h3>Invoice items</h3><button class="button secondary-button" type="button" data-action="add-invoice-item">＋ Add item</button></div>
-      <div class="workspace-table-wrap invoice-items-wrap"><table class="workspace-table invoice-items-table"><thead><tr><th>Description</th><th>Qty</th><th>Unit price (Rs)</th><th>Amount</th><th></th></tr></thead><tbody id="invoiceItems">${lineItems.map(invoiceLineMarkup).join('')}</tbody></table></div>
+      <div class="workspace-table-wrap invoice-items-wrap"><table class="workspace-table invoice-items-table"><thead><tr><th>Description</th><th>Qty</th><th>Unit price (Rs)</th><th>Advance</th><th></th></tr></thead><tbody id="invoiceItems">${lineItems.map(invoiceLineMarkup).join('')}</tbody></table></div>
       <div class="invoice-totals">
         <div><span>Subtotal</span><strong id="invoiceSubtotal">Rs 0.00</strong></div>
         <label><span>Collected advance (Rs)</span><output id="invoiceAdvance" data-paisa="${advancePaisa}">Rs ${invoiceAmount(advancePaisa)}</output></label>
@@ -1050,6 +1088,11 @@ function renderWorkspace(view, data) {
     else if (element.dataset.action === 'update-prescribed-sessions') element.addEventListener('change', () => updatePrescribedSessions(element, view));
     else element.addEventListener('click', () => handleWorkspaceAction(element, view));
   });
+  if (view === 'Footfall' && currentUser.role === 'gymkhana') {
+    $('#footfallMonthPicker').addEventListener('change', event => {
+      $('#downloadFootfallReport').hidden = !isClosedMonth(event.currentTarget.value);
+    });
+  }
 }
 
 async function openWorkspace(view, month = '') {
@@ -1136,6 +1179,13 @@ async function handleWorkspaceAction(button, view) {
       const data = await api(`/api/workspace?${query}`);
       if (currentView === view) showFootfallRecordModal(formatMonthLabel(month), data.detailRows || []);
     } catch (error) { showToast(error.message); }
+    return;
+  }
+  if (action === 'download-footfall-report') {
+    const month = $('#footfallMonthPicker')?.value || '';
+    if (!isClosedMonth(month)) return showToast('Monthly Excel reports are available after the month closes.');
+    try { await downloadMonthlyFootfallReport(month); }
+    catch (error) { showToast(error.message); }
     return;
   }
   if (action === 'new-appointment') return openCheckin();
@@ -1471,6 +1521,8 @@ function openCheckin() {
   syncRegistrationMode();
   const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Karachi' }).format(new Date());
   form.elements.date.value = today;
+  form.elements.packagePurchaseDate.value = today;
+  delete form.elements.packagePurchaseDate.dataset.edited;
   form.elements.time.value = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Karachi', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(new Date());
   $('#checkinModal').showModal();
 }
@@ -1487,8 +1539,28 @@ function resetMemberLookup() {
   }
   form.elements.sessionsPrescribed.readOnly = false;
   form.elements.sessionsPrescribed.value = '';
+  form.elements.packageSelection.value = '';
+  populateExistingPackageOptions([]);
+  syncPackageSelection();
   $('#memberHistory').hidden = true;
   $('#memberHistory').innerHTML = '';
+}
+
+function populateExistingPackageOptions(packages) {
+  const select = $('#packageSelection');
+  select.querySelector('[data-existing-package-options]')?.remove();
+  if (packages.length) {
+    const group = document.createElement('optgroup');
+    group.label = 'Use an existing package';
+    group.dataset.existingPackageOptions = 'true';
+    for (const packageRecord of packages) {
+      const option = document.createElement('option');
+      option.value = `existing:${packageRecord.id}`;
+      option.textContent = `${packageRecord.packageType} · bought ${packageRecord.purchaseDate} · ${packageRecord.sessionsRemaining} session(s) left`;
+      group.append(option);
+    }
+    select.insertBefore(group, select.querySelector('optgroup'));
+  }
 }
 
 async function lookupGymkhanaMember() {
@@ -1514,6 +1586,7 @@ async function lookupGymkhanaMember() {
     form.elements.sessionsPrescribed.value = result.member.sessionsPrescribed ?? '';
     form.elements.sessionsPrescribed.readOnly = true;
     for (const fieldName of ['name', 'phone', 'age']) form.elements[fieldName].readOnly = true;
+    populateExistingPackageOptions(result.packages || []);
     form.elements.visit.value = 'Follow-up';
     const visits = result.visits.map(visit => `<div class="member-history-row"><span>${text(visit.date)} · ${text(visit.time)}</span><span>${text(visit.visit)}</span><span>${text(visit.doctor)}</span><span>${text(statusLabel(visit.status))}</span></div>`).join('');
     panel.innerHTML = `<div class="member-history-heading"><span>Member found · ${text(result.member.membershipId)}</span><small>${result.visitCount} previous ${result.visitCount === 1 ? 'visit' : 'visits'}</small></div><div class="member-history-list">${visits || '<div class="member-history-empty">No previous appointments found.</div>'}</div>`;
@@ -1640,6 +1713,8 @@ $('#checkinForm').addEventListener('submit', async event => {
     const result = await api('/api/checkins', { method: 'POST', body: JSON.stringify({
       name: form.get('name'), registrationMode: form.get('registrationMode'), membershipId: form.get('membershipId'), patientType: form.get('patientType'), phone: form.get('phone'), age: form.get('age') ? Number(form.get('age')) : null, condition: form.get('condition'),
       sessionsPrescribed: form.get('sessionsPrescribed') ? Number(form.get('sessionsPrescribed')) : null,
+      packageSelection: form.get('packageSelection'),
+      packagePurchaseDate: form.get('packagePurchaseDate'),
       doctorId: form.get('doctor'), visitType: form.get('visit'), date: form.get('date'), time: form.get('time'),
       paymentMode: form.get('payment'), paymentStatus: form.get('paymentStatus'), amountPaisa: Math.round(amount * 100)
     }) });
@@ -1647,7 +1722,7 @@ $('#checkinForm').addEventListener('submit', async event => {
     resetMemberLookup();
     $('#checkinModal').close();
     await loadDashboard();
-    showToast(result.existingPatient ? 'Existing member found. Follow-up attached to their profile.' : result.membershipMissing ? `Appointment-only patient added. Appointment ID #${result.appointmentNumber}.` : `New member checked in. Appointment ID #${result.appointmentNumber}.`);
+    showToast(`${result.existingPatient ? 'Existing member found. Follow-up attached to their profile.' : result.membershipMissing ? `Appointment-only patient added. Appointment ID #${result.appointmentNumber}.` : `New member checked in. Appointment ID #${result.appointmentNumber}.`}${result.packagePurchased ? ' Package purchase recorded.' : ''}`);
   } catch (error) { showToast(error.message); }
 });
 
@@ -1759,6 +1834,11 @@ api('/api/session').then(async result => {
 
 $('#membershipIdInput').addEventListener('change', lookupGymkhanaMember);
 $('#registrationMode').addEventListener('change', syncRegistrationMode);
+$('#packageSelection').addEventListener('change', syncPackageSelection);
+$('#checkinForm').elements.packagePurchaseDate.addEventListener('change', event => {
+  event.currentTarget.dataset.edited = 'true';
+});
+$('#checkinForm').elements.date.addEventListener('change', syncPackageSelection);
 $('#membershipIdInput').addEventListener('keydown', event => {
   if (event.key === 'Enter') {
     event.preventDefault();

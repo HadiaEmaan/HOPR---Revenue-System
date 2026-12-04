@@ -126,6 +126,8 @@
         <label class="field">Age<input name="age" type="number" min="0" max="130" placeholder="Optional"></label>
         <label class="field">Assigned doctor<select name="doctor"><option>Dr. Ayesha Malik</option><option>Dr. Hamza Raza</option><option>Dr. Sara Ahmed</option></select></label>
         <label class="field" id="sessionsPrescribedField">Sessions prescribed<input name="sessionsPrescribed" type="number" min="1" max="100" step="1" inputmode="numeric" placeholder="Doctor's plan, e.g. 10"></label>
+        <label class="field full" id="packageSelectionField">Package for this visit<select id="packageSelection" name="packageSelection"><option value="">No package purchase</option><optgroup label="Record a new purchase"><option value="new:single">Single session · Rs 1,500</option><option value="new:five">5 Sessions Package · Rs 6,500</option><option value="new:seven">7 Sessions Package · Rs 8,400</option><option value="new:ten">10 Sessions Package · Rs 10,000</option></optgroup></select></label>
+        <label class="field" id="packagePurchaseDateField" hidden>Package purchase date<input name="packagePurchaseDate" type="date"></label>
         <label class="field">Visit type<select name="visit"><option>Consultation</option><option>New patient</option><option>Follow-up</option></select></label>
         <label class="field">Pain area / condition<input name="condition" maxlength="80" placeholder="e.g. Shoulder pain"></label>
         <label class="field">Appointment date<input name="date" type="date" required></label>
@@ -183,6 +185,6 @@
     </form>
   </dialog>
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="secure-app.js?v=patient-payment-20261203a"></script>
+  <script src="secure-app.js?v=month-end-export-20261203a"></script>
 </body>
 </html>

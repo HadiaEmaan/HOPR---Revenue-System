@@ -9,7 +9,13 @@
   },
   "dependencies": {
     "@libsql/client": "^0.18.0",
+    "exceljs": "^4.4.0",
     "pdf-lib": "^1.17.1"
+  },
+  "overrides": {
+    "exceljs": {
+      "uuid": "^11.1.1"
+    }
   },
   "engines": {
     "node": ">=24.0.0"

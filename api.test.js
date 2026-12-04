@@ -10,6 +10,7 @@ const net = require('node:net');
 const { spawn, spawnSync } = require('node:child_process');
 const { DatabaseSync } = require('node:sqlite');
 const { PDFDocument } = require('pdf-lib');
+const ExcelJS = require('exceljs');
 
 test('Vercel-bundled static assets stay in sync with root assets', () => {
   const assetNames = [
@@ -687,10 +688,16 @@ test('server enforces sessions, roles, doctor scope and audit masking', async t 
   assert.equal(indexPage.status, 200);
   assert.equal(indexPage.headers.get('cache-control'), 'no-cache');
   const indexPageSource = await indexPage.text();
-  assert.match(indexPageSource, /secure-app\.js\?v=patient-payment-20261203a/, 'patient payment details should load as a fresh client bundle');
+  assert.match(indexPageSource, /secure-app\.js\?v=month-end-export-20261203a/, 'package tracking and monthly reports should load as a fresh client bundle');
+  assert.match(indexPageSource, /id="packageSelection" name="packageSelection"/, 'check-in should capture explicit package purchases');
+  assert.match(indexPageSource, /name="packagePurchaseDate" type="date"/, 'package purchases should record their purchase date');
   assert.match(indexPageSource, /id="appointmentIdField" hidden>Appointment ID<input name="appointmentIdPreview" readonly placeholder="Generated after saving"/, 'appointment IDs should stay automatically generated');
   assert.match(indexPageSource, /id="patientTypeField" hidden>Who<input name="patientType" maxlength="80"[^>]*placeholder="Imam father, Guest, Staff, etc\."/);
   const assessmentUiSource = await assessmentUi.text();
+  assert.match(assessmentUiSource, /data-action="download-footfall-report"/, 'Gymkhana Footfall should offer a monthly Excel download');
+  assert.match(assessmentUiSource, /function downloadMonthlyFootfallReport\(month\)/, 'the report action should download the workbook');
+  assert.match(assessmentUiSource, /patient-invoice-summary">Total: Rs \$\{invoiceAmount\(row\.invoiceSubtotalPaisa\)\}<small>Advance: Rs/, 'Patient invoice summaries should label collected payment as advance');
+  assert.match(assessmentUiSource, /<th>Unit price \(Rs\)<\/th><th>Advance<\/th>/, 'invoice table should label the requested column as Advance');
   assert.match(assessmentUiSource, /function profileNameFor\(user\)[\s\S]*if \(user\.role !== 'doctor'\) return user\.name;[\s\S]*return name \? `Dr\. \$\{name\}` : 'Doctor';/, 'doctor dashboard profiles should show the doctor title with the name');
   assert.match(assessmentUiSource, /'#profileName'\)\.textContent = profileNameFor\(user\)/, 'the authenticated profile should render the doctor display name');
   assert.match(assessmentUiSource, /function renderDashboard\(data\)[\s\S]*'#profileName'\)\.textContent = profileNameFor\(currentUser\)/, 'dashboard refreshes should keep the doctor title beside the sidebar name');
@@ -1197,6 +1204,107 @@ test('server enforces sessions, roles, doctor scope and audit masking', async t 
   assert.equal(guestMemberHistory.response.status, 404);
   const doctorAppointments = await request('/api/workspace?view=My%20appointments', { cookie: doctorA.cookie });
   assert.ok(doctorAppointments.body.rows.some(row => row.id === appointmentOnly.body.appointmentId && row.appointmentNumber === appointmentOnly.body.appointmentNumber));
+
+  const packageVisitDate = dateOffset(-40);
+  const packageMonth = packageVisitDate.slice(0, 7);
+  const packageSpecs = [
+    { key: 'single', membershipId: 'GYM-REPORT-SINGLE', name: 'Report Single Patient', time: '09:00', patientFee: 1500, clinicShare: 1100, clubShare: 400 },
+    { key: 'five', membershipId: 'GYM-REPORT-FIVE', name: 'Report Five Patient', time: '09:30', patientFee: 1300, clinicShare: 980, clubShare: 320 },
+    { key: 'seven', membershipId: 'GYM-REPORT-SEVEN', name: 'Report Seven Patient', time: '10:00', patientFee: 1200, clinicShare: 914.29, clubShare: 285.72 },
+    { key: 'ten', membershipId: 'GYM-REPORT-TEN', name: 'Report Ten Patient', time: '10:30', patientFee: 1000, clinicShare: 760, clubShare: 240 }
+  ];
+  const invalidPackageSelection = await request('/api/checkins', {
+    method: 'POST', cookie: manager.cookie,
+    body: JSON.stringify({
+      name: 'Invalid Package Patient', phone: '03000000111', membershipId: 'GYM-REPORT-INVALID', doctorId: doctorA.id,
+      date: packageVisitDate, time: '08:30', packageSelection: 'new:constructor', packagePurchaseDate: packageVisitDate
+    })
+  });
+  assert.equal(invalidPackageSelection.response.status, 400, 'package selection should accept only configured rate-card types');
+  const packageAppointments = [];
+  for (const spec of packageSpecs) {
+    const purchase = await request('/api/checkins', {
+      method: 'POST', cookie: manager.cookie,
+      body: JSON.stringify({
+        name: spec.name, phone: '03000000111', membershipId: spec.membershipId, sessionsPrescribed: 10,
+        doctorId: doctorA.id, visitType: 'Follow-up', date: packageVisitDate, time: spec.time,
+        paymentMode: 'Cash', amountPaisa: 650000, packageSelection: `new:${spec.key}`, packagePurchaseDate: packageVisitDate
+      })
+    });
+    assert.equal(purchase.response.status, 201, JSON.stringify(purchase.body));
+    assert.equal(purchase.body.packagePurchased, true);
+    packageAppointments.push({ ...spec, ...purchase.body });
+  }
+  const fivePackageLookup = await request('/api/members/GYM-REPORT-FIVE', { cookie: manager.cookie });
+  assert.equal(fivePackageLookup.body.packages[0].sessionsRemaining, 5);
+  const secondFiveVisit = await request('/api/checkins', {
+    method: 'POST', cookie: manager.cookie,
+    body: JSON.stringify({
+      name: 'Report Five Patient', phone: '03000000111', membershipId: 'GYM-REPORT-FIVE', doctorId: doctorA.id,
+      visitType: 'Follow-up', date: packageVisitDate, time: '11:00', paymentMode: 'Cash', amountPaisa: 0,
+      packageSelection: `existing:${packageAppointments[1].packageId}`
+    })
+  });
+  assert.equal(secondFiveVisit.response.status, 201, JSON.stringify(secondFiveVisit.body));
+  packageAppointments.push({ ...packageSpecs[1], ...secondFiveVisit.body, time: '11:00', sessionNumber: 2 });
+  for (const appointment of packageAppointments) {
+    const attendance = await request(`/api/appointments/${appointment.appointmentId}/attendance`, {
+      method: 'PATCH', cookie: manager.cookie, body: JSON.stringify({ attendanceStatus: 'Present' })
+    });
+    assert.equal(attendance.response.status, 200, JSON.stringify(attendance.body));
+    const note = await request('/api/notes', {
+      method: 'POST', cookie: doctorA.cookie,
+      body: JSON.stringify({
+        appointmentId: appointment.appointmentId,
+        note: `Session service for ${appointment.name}.`,
+        treatmentPlan: `Continue treatment for ${appointment.name}.`
+      })
+    });
+    assert.equal(note.response.status, 201, JSON.stringify(note.body));
+  }
+  const exhaustedSinglePackage = await request('/api/checkins', {
+    method: 'POST', cookie: manager.cookie,
+    body: JSON.stringify({
+      name: 'Report Single Patient', phone: '03000000111', membershipId: packageSpecs[0].membershipId,
+      doctorId: doctorA.id, visitType: 'Follow-up', date: packageVisitDate, time: '12:00', packageSelection: `existing:${packageAppointments[0].packageId}`
+    })
+  });
+  assert.equal(exhaustedSinglePackage.response.status, 409, 'a completed single-session package should not be reused');
+  assert.equal((await request('/api/members/GYM-REPORT-FIVE', { cookie: manager.cookie })).body.packages[0].sessionsRemaining, 3);
+  const monthlyExport = await fetch(`${baseUrl}/api/footfall/monthly-export?month=${packageMonth}`, {
+    headers: { Cookie: gymkhana.cookie }
+  });
+  assert.equal(monthlyExport.status, 200);
+  assert.match(monthlyExport.headers.get('content-type'), /spreadsheetml\.sheet/);
+  assert.match(monthlyExport.headers.get('content-disposition'), new RegExp(`hopr-gymkhana-${packageMonth}\\.xlsx`));
+  const reportWorkbook = new ExcelJS.Workbook();
+  await reportWorkbook.xlsx.load(Buffer.from(await monthlyExport.arrayBuffer()));
+  const visitSheet = reportWorkbook.getWorksheet('Visit Details');
+  const fivePackageRows = visitSheet.getRows(2, visitSheet.rowCount - 1)
+    .filter(row => row.getCell(4).value === 'GYM-REPORT-FIVE');
+  assert.equal(visitSheet.rowCount, 6, 'the report should have one row per attended package visit');
+  assert.equal(fivePackageRows.length, 2);
+  assert.deepEqual(fivePackageRows.map(row => row.getCell(7).value), ['1 of 5', '2 of 5']);
+  assert.equal(fivePackageRows[0].getCell(6).value, packageVisitDate);
+  assert.equal(fivePackageRows[0].getCell(8).value, 'Session service for Report Five Patient.');
+  assert.equal(fivePackageRows[0].getCell(9).value, 'Continue treatment for Report Five Patient.');
+  assert.deepEqual(
+    packageSpecs.map(spec => {
+      const row = visitSheet.getRows(2, visitSheet.rowCount - 1).find(item => item.getCell(4).value === spec.membershipId);
+      return [row.getCell(10).value, row.getCell(11).value, row.getCell(12).value];
+    }),
+    packageSpecs.map(spec => [spec.patientFee, spec.clinicShare, spec.clubShare])
+  );
+  const dailyTotalsSheet = reportWorkbook.getWorksheet('Daily Totals');
+  const packageDailyTotal = dailyTotalsSheet.getRows(2, dailyTotalsSheet.rowCount - 1)
+    .find(row => row.getCell(1).value === packageVisitDate);
+  assert.deepEqual(
+    [packageDailyTotal.getCell(2).value, packageDailyTotal.getCell(3).value, packageDailyTotal.getCell(4).value, packageDailyTotal.getCell(5).value],
+    [5, 6300, 4734.29, 1565.72]
+  );
+  const currentMonthExport = await request(`/api/footfall/monthly-export?month=${clinicToday.slice(0, 7)}`, { cookie: gymkhana.cookie });
+  assert.equal(currentMonthExport.response.status, 400, 'only completed months can be exported');
+  assert.equal((await request(`/api/footfall/monthly-export?month=${packageMonth}`, { cookie: manager.cookie })).response.status, 403);
 
   const task = await request('/api/tasks', { method: 'POST', cookie: manager.cookie, body: JSON.stringify({ title: 'Check treatment room', dueDate: new Date().toISOString().slice(0, 10) }) });
   assert.equal(task.response.status, 201);

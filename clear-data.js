@@ -12,6 +12,7 @@ const dataTables = [
   'payments',
   'appointment_references',
   'clinical_notes',
+  'patient_packages',
   'appointments',
   'patients',
   'expenses',

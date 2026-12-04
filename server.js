@@ -9,6 +9,13 @@ const { pathToFileURL } = require('node:url');
 const { createClient } = require('@libsql/client');
 const { PDFDocument, StandardFonts, rgb } = require('pdf-lib');
 
+const gymkhanaPackages = Object.freeze({
+  single: { label: 'Single session', sessions: 1, patientFeePaisa: 150000, clinicSharePaisa: 110000, clubSharePaisa: 40000 },
+  five: { label: '5 Sessions Package', sessions: 5, patientFeePaisa: 650000, clinicSharePaisa: 490000, clubSharePaisa: 160000 },
+  seven: { label: '7 Sessions Package', sessions: 7, patientFeePaisa: 840000, clinicSharePaisa: 640000, clubSharePaisa: 200000 },
+  ten: { label: '10 Sessions Package', sessions: 10, patientFeePaisa: 1000000, clinicSharePaisa: 760000, clubSharePaisa: 240000 }
+});
+
 const bundledStaticFiles = new Map([
   ['index.html', require.resolve('./api/static/index.html')],
   ['styles.css', require.resolve('./api/static/styles.css')],
@@ -183,7 +190,7 @@ const db = {
   }
 };
 
-const schemaVersion = 5;
+const schemaVersion = 6;
 
 async function initializeSchema() {
 if (!tursoDatabaseUrl && !process.env.VERCEL) fs.mkdirSync(path.dirname(dbPath), { recursive: true });
@@ -221,12 +228,25 @@ await db.exec(`
     created_by TEXT NOT NULL REFERENCES users(id),
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
+  CREATE TABLE IF NOT EXISTS patient_packages (
+    id TEXT PRIMARY KEY,
+    patient_id TEXT NOT NULL REFERENCES patients(id) ON DELETE CASCADE,
+    package_type TEXT NOT NULL,
+    purchase_date TEXT NOT NULL,
+    sessions_total INTEGER NOT NULL CHECK (sessions_total > 0),
+    patient_fee_paisa INTEGER NOT NULL CHECK (patient_fee_paisa >= 0),
+    clinic_share_paisa INTEGER NOT NULL CHECK (clinic_share_paisa >= 0),
+    club_share_paisa INTEGER NOT NULL CHECK (club_share_paisa >= 0),
+    recorded_by TEXT NOT NULL REFERENCES users(id),
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
   CREATE TABLE IF NOT EXISTS appointments (
     id TEXT PRIMARY KEY,
     patient_id TEXT NOT NULL REFERENCES patients(id),
     doctor_id TEXT NOT NULL REFERENCES users(id),
     appointment_date TEXT NOT NULL,
     appointment_time TEXT NOT NULL,
+    package_id TEXT REFERENCES patient_packages(id) ON DELETE SET NULL,
     visit_type TEXT NOT NULL CHECK (visit_type IN ('New patient','Follow-up')),
     visit_category TEXT NOT NULL DEFAULT '',
     session_number INTEGER NOT NULL DEFAULT 1 CHECK (session_number > 0),
@@ -405,6 +425,10 @@ if (!appointmentColumns.some(column => column.name === 'session_number')) {
 if (!appointmentColumns.some(column => column.name === 'attendance_status')) {
   await db.exec("ALTER TABLE appointments ADD COLUMN attendance_status TEXT CHECK (attendance_status IN ('Present','Absent'))");
 }
+if (!appointmentColumns.some(column => column.name === 'package_id')) {
+  await db.exec('ALTER TABLE appointments ADD COLUMN package_id TEXT REFERENCES patient_packages(id) ON DELETE SET NULL');
+}
+await db.exec('CREATE INDEX IF NOT EXISTS appointments_package_idx ON appointments(package_id)');
 await db.exec('DROP INDEX IF EXISTS patients_membership_id_unique');
 await db.exec("CREATE UNIQUE INDEX IF NOT EXISTS patients_gymkhana_membership_id_unique ON patients(membership_id COLLATE NOCASE) WHERE membership_id != '' AND membership_source = 'gymkhana'");
 if (!paymentColumns.some(column => column.name === 'payment_status')) {
@@ -587,6 +611,10 @@ function ensureDbReady() {
 }
 
 function makeId(prefix) { return `${prefix}_${crypto.randomUUID()}`; }
+function packageSessionAmount(totalPaisa, sessions, sessionNumber) {
+  const baseAmount = Math.floor(totalPaisa / sessions);
+  return baseAmount + (sessionNumber <= totalPaisa % sessions ? 1 : 0);
+}
 function passwordDigest(password, salt) { return crypto.pbkdf2Sync(password, salt, 310000, 32, 'sha256').toString('hex'); }
 function passwordHashMatches(password, salt, storedHash) {
   if (typeof salt !== 'string' || typeof storedHash !== 'string' || !/^[a-f\d]{64}$/i.test(storedHash)) return false;
@@ -1224,6 +1252,135 @@ async function getWorkspace(user, view, requestedMonth = '', requestedDate = '')
   return { view, rows: [] };
 }
 
+async function buildMonthlyFootfallWorkbook(month) {
+  const [year, monthNumber] = month.split('-').map(Number);
+  const startDate = `${month}-01`;
+  const endDate = new Date(Date.UTC(year, monthNumber, 1)).toISOString().slice(0, 10);
+  const visits = await db.prepare(`WITH present_visits AS (
+      SELECT a.id, a.appointment_date AS visitDate, a.appointment_time AS visitTime,
+        a.package_id AS packageId, p.name AS patientName,
+        COALESCE(NULLIF(p.membership_id, ''), 'Appointment #' || ar.appointment_number) AS membershipId,
+        ar.appointment_number AS appointmentNumber,
+        pkg.package_type AS packageType, pkg.purchase_date AS purchaseDate,
+        pkg.sessions_total AS sessionsTotal, pkg.patient_fee_paisa AS patientFeePaisa,
+        pkg.clinic_share_paisa AS clinicSharePaisa, pkg.club_share_paisa AS clubSharePaisa,
+        ROW_NUMBER() OVER (PARTITION BY a.package_id
+          ORDER BY a.appointment_date, a.appointment_time, a.created_at, a.id) AS packageSession,
+        (SELECT n.note FROM clinical_notes n WHERE n.appointment_id = a.id
+          ORDER BY n.created_at DESC, n.id DESC LIMIT 1) AS sessionNote,
+        (SELECT n.treatment_plan FROM clinical_notes n WHERE n.appointment_id = a.id
+          ORDER BY n.created_at DESC, n.id DESC LIMIT 1) AS treatmentPlan
+      FROM appointments a
+      JOIN patients p ON p.id = a.patient_id
+      JOIN appointment_references ar ON ar.appointment_id = a.id
+      LEFT JOIN patient_packages pkg ON pkg.id = a.package_id
+      WHERE a.attendance_status = 'Present' AND a.status != 'Cancelled'
+    )
+    SELECT * FROM present_visits WHERE visitDate >= ? AND visitDate < ?
+    ORDER BY visitDate, visitTime, patientName, appointmentNumber`).all(startDate, endDate);
+
+  const ExcelJS = require('exceljs');
+  const workbook = new ExcelJS.Workbook();
+  workbook.creator = 'HOPR Clinic Desk';
+  workbook.subject = `Gymkhana monthly visit and club-share report for ${month}`;
+  workbook.created = new Date();
+
+  const visitSheet = workbook.addWorksheet('Visit Details');
+  visitSheet.columns = [
+    { header: 'Visit date', key: 'visitDate', width: 14 },
+    { header: 'Appointment ID', key: 'appointmentNumber', width: 16 },
+    { header: 'Patient name', key: 'patientName', width: 26 },
+    { header: 'Membership number', key: 'membershipId', width: 24 },
+    { header: 'Package', key: 'packageType', width: 24 },
+    { header: 'Package purchase date', key: 'purchaseDate', width: 22 },
+    { header: 'Session availed', key: 'sessionAvailed', width: 17 },
+    { header: 'Session note', key: 'sessionNote', width: 48 },
+    { header: 'Treatment plan', key: 'treatmentPlan', width: 48 },
+    { header: 'Patient fee (Rs)', key: 'patientFee', width: 18 },
+    { header: 'Clinic share (Rs)', key: 'clinicShare', width: 18 },
+    { header: 'Club share (Rs)', key: 'clubShare', width: 18 }
+  ];
+  visitSheet.views = [{ state: 'frozen', ySplit: 1 }];
+  visitSheet.autoFilter = { from: 'A1', to: 'L1' };
+  const dailyTotals = new Map();
+  for (const visit of visits) {
+    const sessionsTotal = Number(visit.sessionsTotal) || 0;
+    const sessionNumber = Number(visit.packageSession) || 0;
+    const hasPackage = Boolean(visit.packageId && sessionsTotal && sessionNumber);
+    const patientFeePaisa = hasPackage ? packageSessionAmount(visit.patientFeePaisa, sessionsTotal, sessionNumber) : 0;
+    const clinicSharePaisa = hasPackage ? packageSessionAmount(visit.clinicSharePaisa, sessionsTotal, sessionNumber) : 0;
+    const clubSharePaisa = hasPackage ? packageSessionAmount(visit.clubSharePaisa, sessionsTotal, sessionNumber) : 0;
+    visitSheet.addRow({
+      visitDate: visit.visitDate,
+      appointmentNumber: visit.appointmentNumber,
+      patientName: visit.patientName,
+      membershipId: visit.membershipId,
+      packageType: visit.packageType || 'No package recorded',
+      purchaseDate: visit.purchaseDate || '',
+      sessionAvailed: hasPackage ? `${sessionNumber} of ${sessionsTotal}` : '',
+      sessionNote: visit.sessionNote || '',
+      treatmentPlan: visit.treatmentPlan || '',
+      patientFee: patientFeePaisa / 100,
+      clinicShare: clinicSharePaisa / 100,
+      clubShare: clubSharePaisa / 100
+    });
+    const totals = dailyTotals.get(visit.visitDate) || { visits: 0, patientFeePaisa: 0, clinicSharePaisa: 0, clubSharePaisa: 0 };
+    totals.visits += 1;
+    totals.patientFeePaisa += patientFeePaisa;
+    totals.clinicSharePaisa += clinicSharePaisa;
+    totals.clubSharePaisa += clubSharePaisa;
+    dailyTotals.set(visit.visitDate, totals);
+  }
+  visitSheet.getRow(1).font = { bold: true, color: { argb: 'FFFFFFFF' } };
+  visitSheet.getRow(1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF062A4D' } };
+  for (const row of visitSheet.getRows(2, visits.length) || []) {
+    row.getCell(10).numFmt = '"Rs" #,##0.00';
+    row.getCell(11).numFmt = '"Rs" #,##0.00';
+    row.getCell(12).numFmt = '"Rs" #,##0.00';
+  }
+
+  const dailySheet = workbook.addWorksheet('Daily Totals');
+  dailySheet.columns = [
+    { header: 'Visit date', key: 'visitDate', width: 16 },
+    { header: 'Attended visits', key: 'visits', width: 18 },
+    { header: 'Patient fee total (Rs)', key: 'patientFee', width: 24 },
+    { header: 'Clinic share total (Rs)', key: 'clinicShare', width: 24 },
+    { header: 'Club share total (Rs)', key: 'clubShare', width: 24 }
+  ];
+  dailySheet.views = [{ state: 'frozen', ySplit: 1 }];
+  let grandPatientFee = 0;
+  let grandClinicShare = 0;
+  let grandClubShare = 0;
+  for (const [visitDate, totals] of dailyTotals) {
+    dailySheet.addRow({
+      visitDate,
+      visits: totals.visits,
+      patientFee: totals.patientFeePaisa / 100,
+      clinicShare: totals.clinicSharePaisa / 100,
+      clubShare: totals.clubSharePaisa / 100
+    });
+    grandPatientFee += totals.patientFeePaisa;
+    grandClinicShare += totals.clinicSharePaisa;
+    grandClubShare += totals.clubSharePaisa;
+  }
+  dailySheet.addRow({
+    visitDate: 'Grand total',
+    visits: visits.length,
+    patientFee: grandPatientFee / 100,
+    clinicShare: grandClinicShare / 100,
+    clubShare: grandClubShare / 100
+  });
+  dailySheet.getRow(1).font = { bold: true, color: { argb: 'FFFFFFFF' } };
+  dailySheet.getRow(1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF062A4D' } };
+  dailySheet.getRow(dailySheet.rowCount).font = { bold: true };
+  for (const row of dailySheet.getRows(2, dailySheet.rowCount - 1) || []) {
+    row.getCell(3).numFmt = '"Rs" #,##0.00';
+    row.getCell(4).numFmt = '"Rs" #,##0.00';
+    row.getCell(5).numFmt = '"Rs" #,##0.00';
+  }
+  return Buffer.from(await workbook.xlsx.writeBuffer());
+}
+
 function contentSecurityHeaders() {
   return {
     'Content-Security-Policy': "default-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; script-src 'self' https://vercel.live https://*.vercel.live; img-src 'self' data:; connect-src 'self' https://vercel.live https://*.vercel.live wss://*.vercel.live; frame-src https://vercel.live https://*.vercel.live; base-uri 'self'; form-action 'self'; frame-ancestors 'none'",
@@ -1385,6 +1542,21 @@ async function routeApi(request, response, url) {
     return sendJson(response, 200, await dashboard(user, selectedDate, mode));
   }
 
+  if (url.pathname === '/api/footfall/monthly-export' && request.method === 'GET') {
+    if (!requireRole(user, ['admin', 'gymkhana'])) return sendJson(response, 403, { error: 'Monthly Gymkhana reports are not available to your role.' });
+    const month = url.searchParams.get('month') || '';
+    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) return sendJson(response, 400, { error: 'Choose a valid report month.' });
+    if (month >= todayString().slice(0, 7)) return sendJson(response, 400, { error: 'Monthly reports are available after the month closes.' });
+    const workbook = await buildMonthlyFootfallWorkbook(month);
+    response.writeHead(200, {
+      'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      'Content-Disposition': `attachment; filename="hopr-gymkhana-${month}.xlsx"`,
+      'Cache-Control': 'private, no-store',
+      'X-Content-Type-Options': 'nosniff'
+    });
+    return response.end(workbook);
+  }
+
   const memberHistoryMatch = url.pathname.match(/^\/api\/members\/([^/]+)$/);
   if (memberHistoryMatch && request.method === 'GET') {
     if (!requireRole(user, ['admin', 'manager', 'doctor'])) return sendJson(response, 403, { error: 'Member lookup is not available to your role.' });
@@ -1394,6 +1566,21 @@ async function routeApi(request, response, url) {
     if (user.role === 'doctor' && !await db.prepare("SELECT 1 FROM appointments WHERE patient_id = ? AND doctor_id = ? AND status != 'Cancelled' LIMIT 1").get(member.id, user.id)) {
       return sendJson(response, 404, { error: 'Member not found in your assigned caseload.' });
     }
+    const packages = ['admin', 'manager'].includes(user.role)
+      ? await db.prepare(`SELECT activePackages.*,
+          activePackages.sessionsTotal - activePackages.sessionsUsed AS sessionsRemaining
+        FROM (
+          SELECT pkg.id, pkg.package_type AS packageType, pkg.purchase_date AS purchaseDate,
+            pkg.sessions_total AS sessionsTotal,
+            COUNT(CASE WHEN a.attendance_status = 'Present' AND a.status != 'Cancelled' THEN a.id END) AS sessionsUsed
+          FROM patient_packages pkg
+          LEFT JOIN appointments a ON a.package_id = pkg.id
+          WHERE pkg.patient_id = ?
+          GROUP BY pkg.id
+        ) activePackages
+        WHERE activePackages.sessionsUsed < activePackages.sessionsTotal
+        ORDER BY activePackages.purchaseDate, activePackages.id`).all(member.id)
+      : [];
     const visits = await db.prepare(`SELECT a.id, ar.appointment_number AS appointmentNumber, a.appointment_date AS date,
       a.appointment_time AS time, COALESCE(NULLIF(a.visit_category, ''), a.visit_type) AS visit, a.status, d.name AS doctor
       FROM appointments a JOIN appointment_references ar ON ar.appointment_id = a.id JOIN users d ON d.id = a.doctor_id
@@ -1407,7 +1594,7 @@ async function routeApi(request, response, url) {
           WHERE n.patient_id = ?${user.role === 'doctor' ? ' AND n.doctor_id = ?' : ''}
           ORDER BY n.created_at DESC LIMIT 100`).all(...(user.role === 'doctor' ? [member.id, user.id] : [member.id]))
       : [];
-    return sendJson(response, 200, { member, visitCount: visits.length, visits, notes });
+    return sendJson(response, 200, { member, visitCount: visits.length, visits, notes, packages });
   }
 
   const appointmentLookupMatch = url.pathname.match(/^\/api\/appointment-lookup\/(\d+)$/);
@@ -1555,10 +1742,21 @@ async function routeApi(request, response, url) {
     const paymentMode = ['Cash', 'Online', 'POS', 'Unpaid'].includes(body.paymentMode) ? body.paymentMode : 'Unpaid';
     const paymentStatus = ['Paid', 'Unpaid'].includes(body.paymentStatus) ? body.paymentStatus : paymentMode === 'Unpaid' ? 'Unpaid' : 'Paid';
     const amountPaisa = Number.isSafeInteger(body.amountPaisa) && body.amountPaisa >= 0 ? body.amountPaisa : 0;
+    const packageSelection = typeof body.packageSelection === 'string' ? body.packageSelection : '';
+    const newPackageType = packageSelection.startsWith('new:') ? packageSelection.slice(4) : '';
+    const selectedPackageRate = Object.hasOwn(gymkhanaPackages, newPackageType) ? gymkhanaPackages[newPackageType] : null;
+    const existingPackageId = packageSelection.startsWith('existing:') ? packageSelection.slice(9) : '';
+    const packagePurchaseDate = typeof body.packagePurchaseDate === 'string' ? body.packagePurchaseDate : '';
     const sessionsPrescribed = body.sessionsPrescribed === undefined || body.sessionsPrescribed === null || body.sessionsPrescribed === ''
       ? null
       : Number.isSafeInteger(body.sessionsPrescribed) && body.sessionsPrescribed >= 1 && body.sessionsPrescribed <= 100 ? body.sessionsPrescribed : NaN;
     if (Number.isNaN(sessionsPrescribed)) return sendJson(response, 400, { error: 'Prescribed sessions must be a whole number between 1 and 100.' });
+    if (packageSelection && !selectedPackageRate && !existingPackageId) {
+      return sendJson(response, 400, { error: 'Choose a valid package or an existing package with sessions remaining.' });
+    }
+    if (selectedPackageRate && (!isIsoDate(packagePurchaseDate) || packagePurchaseDate > date)) {
+      return sendJson(response, 400, { error: 'Enter a valid package purchase date that is not after the appointment date.' });
+    }
     if (!name || !phone || !time || !doctorId || registrationMode === 'membership' && !membershipId) {
       return sendJson(response, 400, { error: 'Name, phone, appointment time, doctor and the selected patient ID are required.' });
     }
@@ -1567,6 +1765,7 @@ async function routeApi(request, response, url) {
     const appointmentId = makeId('apt');
     const paymentId = makeId('pay');
     let patientId;
+    let packageId = null;
     let appointmentNumber;
     let existingPatient = false;
     await db.exec('BEGIN IMMEDIATE');
@@ -1587,8 +1786,30 @@ async function routeApi(request, response, url) {
           .run(sessionsPrescribed, patientId);
       }
       const sessionNumber = (await db.prepare("SELECT COALESCE(MAX(session_number), 0) + 1 AS nextSession FROM appointments WHERE patient_id = ? AND status != 'Cancelled'").get(patientId)).nextSession;
-      await db.prepare('INSERT INTO appointments (id, patient_id, doctor_id, appointment_date, appointment_time, visit_type, visit_category, session_number, status, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-        .run(appointmentId, patientId, doctorId, date, time, visitType, visitCategory, sessionNumber, 'Waiting', user.id);
+      if (selectedPackageRate) {
+        packageId = makeId('pkg');
+        await db.prepare(`INSERT INTO patient_packages
+          (id, patient_id, package_type, purchase_date, sessions_total, patient_fee_paisa, clinic_share_paisa, club_share_paisa, recorded_by)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+          .run(packageId, patientId, selectedPackageRate.label, packagePurchaseDate, selectedPackageRate.sessions,
+            selectedPackageRate.patientFeePaisa, selectedPackageRate.clinicSharePaisa, selectedPackageRate.clubSharePaisa, user.id);
+      } else if (existingPackageId) {
+        const selectedPackage = await db.prepare(`SELECT id, sessions_total AS sessionsTotal
+          FROM patient_packages WHERE id = ? AND patient_id = ?`).get(existingPackageId, patientId);
+        if (!selectedPackage) {
+          await db.exec('ROLLBACK');
+          return sendJson(response, 404, { error: 'The selected package was not found for this patient.' });
+        }
+        const usedSessions = await db.prepare(`SELECT COUNT(*) AS count FROM appointments
+          WHERE package_id = ? AND attendance_status = 'Present' AND status != 'Cancelled'`).get(selectedPackage.id);
+        if (usedSessions.count >= selectedPackage.sessionsTotal) {
+          await db.exec('ROLLBACK');
+          return sendJson(response, 409, { error: 'This package has no sessions remaining.' });
+        }
+        packageId = selectedPackage.id;
+      }
+      await db.prepare('INSERT INTO appointments (id, patient_id, doctor_id, appointment_date, appointment_time, package_id, visit_type, visit_category, session_number, status, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+        .run(appointmentId, patientId, doctorId, date, time, packageId, visitType, visitCategory, sessionNumber, 'Waiting', user.id);
       appointmentNumber = (await db.prepare('INSERT INTO appointment_references (appointment_id) VALUES (?)').run(appointmentId)).lastInsertRowid;
       await db.prepare('INSERT INTO payments (id, appointment_id, amount_paisa, payment_mode, payment_status, recorded_by) VALUES (?, ?, ?, ?, ?, ?)')
         .run(paymentId, appointmentId, amountPaisa, paymentMode, paymentStatus, user.id);
@@ -1601,7 +1822,16 @@ async function routeApi(request, response, url) {
       await db.exec('ROLLBACK');
       throw error;
     }
-    return sendJson(response, 201, { ok: true, appointmentId, appointmentNumber, patientId, existingPatient: Boolean(existingPatient), membershipMissing: !membershipId });
+    return sendJson(response, 201, {
+      ok: true,
+      appointmentId,
+      appointmentNumber,
+      patientId,
+      existingPatient: Boolean(existingPatient),
+      membershipMissing: !membershipId,
+      packageId: packageId || undefined,
+      packagePurchased: Boolean(selectedPackageRate)
+    });
   }
 
   if (url.pathname === '/api/users' && request.method === 'POST') {
@@ -1699,10 +1929,30 @@ async function routeApi(request, response, url) {
       return sendJson(response, 400, { error: 'Attendance must be Present, Absent, or Not recorded.' });
     }
     const attendanceStatus = body.attendanceStatus || null;
-    const result = await db.prepare('UPDATE appointments SET attendance_status = ? WHERE id = ?')
-      .run(attendanceStatus, attendanceMatch[1]);
-    if (!result.changes) return sendJson(response, 404, { error: 'Appointment not found.' });
-    await audit(user.id, 'appointment_attendance_updated', 'appointment', attendanceMatch[1], { attendanceStatus: attendanceStatus || 'Not recorded' });
+    await db.exec('BEGIN IMMEDIATE');
+    try {
+      const appointment = await db.prepare('SELECT package_id AS packageId FROM appointments WHERE id = ?').get(attendanceMatch[1]);
+      if (!appointment) {
+        await db.exec('ROLLBACK');
+        return sendJson(response, 404, { error: 'Appointment not found.' });
+      }
+      if (attendanceStatus === 'Present' && appointment.packageId) {
+        const packageRecord = await db.prepare('SELECT sessions_total AS sessionsTotal FROM patient_packages WHERE id = ?').get(appointment.packageId);
+        const usedSessions = await db.prepare(`SELECT COUNT(*) AS count FROM appointments
+          WHERE package_id = ? AND attendance_status = 'Present' AND status != 'Cancelled' AND id != ?`)
+          .get(appointment.packageId, attendanceMatch[1]);
+        if (packageRecord && usedSessions.count >= packageRecord.sessionsTotal) {
+          await db.exec('ROLLBACK');
+          return sendJson(response, 409, { error: 'This package has no sessions remaining.' });
+        }
+      }
+      await db.prepare('UPDATE appointments SET attendance_status = ? WHERE id = ?').run(attendanceStatus, attendanceMatch[1]);
+      await audit(user.id, 'appointment_attendance_updated', 'appointment', attendanceMatch[1], { attendanceStatus: attendanceStatus || 'Not recorded' });
+      await db.exec('COMMIT');
+    } catch (error) {
+      if (db.isTransaction) await db.exec('ROLLBACK');
+      throw error;
+    }
     return sendJson(response, 200, { ok: true, attendanceStatus });
   }
 
