@@ -254,7 +254,7 @@ function renderDashboard(data) {
   $('#headingActions').innerHTML = currentUser.role === 'manager'
     ? '<button class="button primary-button" id="newVisitButton">＋ &nbsp; Patient check-in</button>'
     : currentUser.role === 'admin'
-      ? `${data.historyRestoreBackup?.available ? '<button class="button secondary-button" id="restorePatientHistoryButton">Restore pre-import history</button>' : ''}<button class="button secondary-button" id="importPatientHistoryButton">Import history (.xlsx)</button><button class="button secondary-button" id="newUserButton">＋ &nbsp; Add staff</button><button class="button primary-button" id="newVisitButton">＋ &nbsp; New appointment</button>`
+      ? '<button class="button secondary-button" id="newUserButton">＋ &nbsp; Add staff</button><button class="button primary-button" id="newVisitButton">＋ &nbsp; New appointment</button>'
       : currentUser.role === 'doctor'
           ? '<button class="button primary-button" id="newVisitButton">＋ &nbsp; Add session note</button>'
           : '';
@@ -279,8 +279,6 @@ function renderDashboard(data) {
     openCheckin();
   });
   $('#newUserButton')?.addEventListener('click', createStaffAccount);
-  $('#importPatientHistoryButton')?.addEventListener('click', () => $('#patientHistoryImportFile').click());
-  $('#restorePatientHistoryButton')?.addEventListener('click', restorePatientHistory);
   $('#appointmentList').querySelectorAll('[data-action="complete-appointment"]').forEach(button => button.addEventListener('click', () => markAppointmentComplete(button.dataset.id)));
   populateDoctors(data.doctors || []);
 }
@@ -1964,19 +1962,6 @@ $('#viewAllButton').addEventListener('click', () => {
   scheduleMode = 'week';
   loadDashboard();
 });
-$('#patientHistoryImportFile').addEventListener('change', async event => {
-  const input = event.currentTarget;
-  const [file] = input.files || [];
-  if (!file) return;
-  try {
-    await uploadPatientHistoryImport(file);
-  } catch (error) {
-    showToast(error.message);
-  } finally {
-    input.value = '';
-  }
-});
-
 async function showInitialSetupIfRequired() {
   try {
     const status = await api('/api/setup-status');

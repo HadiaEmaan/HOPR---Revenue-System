@@ -118,11 +118,9 @@ In Admin **Clinical records**, **Patient full record → Open** shows the patien
 
 Doctors can mark an assigned appointment **In progress** while examining the patient, then **Mark complete** when finished. Admin, Clinic Manager/HR, and other dashboard users can see the patient's **In progress** status in their appointment list and live queue; in-progress visits are prioritized in the shared dashboard queue, which refreshes automatically.
 
-## Importing historical patient records
+## Historical spreadsheet data
 
-The admin-only **Import history (.xlsx)** action replaces active patient and appointment history with spreadsheet rows. Choose the original `.xlsx` workbook; the server uploads it in small authenticated chunks, parses it with the existing workbook parser, and shows the detected row count and date range before replacement. The workbook is staged before any patient data changes. Cancelling or a failed upload leaves current records untouched. On completion, the database retains a backup of the replaced patient-related rows, while staff accounts and clinic settings remain. Admins can use **Restore pre-import history** to return to the latest backup if no new patient activity has been recorded since replacement. Date-filtered dashboard views show only rows with matching dates; **Show undated spreadsheet rows** displays rows whose workbook contains no usable date. Keep the spreadsheet private and do not commit or upload it to a third-party service.
-
-If an earlier upload was interrupted, retrying the import offers to discard only its staged rows; existing patient records remain unchanged unless the new import completes.
+The XLSX import and pre-import restore controls have been removed from the Admin dashboard.
 
 ## Clearing clinic data
 
