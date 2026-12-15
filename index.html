@@ -125,13 +125,11 @@
         <label class="field" id="appointmentIdField" hidden>Appointment ID<input name="appointmentIdPreview" readonly placeholder="Generated after saving"></label>
         <label class="field" id="patientTypeField" hidden>Who<input name="patientType" maxlength="80" autocomplete="off" placeholder="Imam father, Guest, Staff, etc."></label>
         <label class="field">Phone number<input name="phone" required inputmode="tel" maxlength="24" placeholder="03xx xxx xxxx"></label>
-        <label class="field">Age<input name="age" type="number" min="0" max="130" placeholder="Optional"></label>
         <label class="field">Assigned doctor<select name="doctor"><option>Dr. Ayesha Malik</option><option>Dr. Hamza Raza</option><option>Dr. Sara Ahmed</option></select></label>
         <label class="field" id="sessionsPrescribedField">Sessions prescribed<input name="sessionsPrescribed" type="number" min="1" max="100" step="1" inputmode="numeric" placeholder="Doctor's plan, e.g. 10"></label>
         <label class="field full" id="packageSelectionField">Package for this visit<select id="packageSelection" name="packageSelection"><option value="">No package purchase</option><optgroup label="Record a new purchase"><option value="new:single">Single session · Rs 1,500</option><option value="new:five">5 Sessions Package · Rs 6,500</option><option value="new:seven">7 Sessions Package · Rs 8,400</option><option value="new:ten">10 Sessions Package · Rs 10,000</option></optgroup></select></label>
         <label class="field" id="packagePurchaseDateField" hidden>Package purchase date<input name="packagePurchaseDate" type="date"></label>
         <label class="field">Visit type<select name="visit"><option>Consultation</option><option>New patient</option><option>Follow-up</option></select></label>
-        <label class="field">Pain area / condition<input name="condition" maxlength="80" placeholder="e.g. Shoulder pain"></label>
         <label class="field">Appointment date<input name="date" type="date" required></label>
         <label class="field">Appointment time<input name="time" type="time" required></label>
         <label class="field">Payment method<select name="payment"><option>Cash</option><option>Online</option><option>POS</option></select></label>
@@ -187,6 +185,6 @@
     </form>
   </dialog>
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="secure-app.js?v=clinic-trans-favicon-logout-20261204a"></script>
+  <script src="secure-app.js?v=patient-history-xlsx-restore-20261204c"></script>
 </body>
 </html>

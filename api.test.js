@@ -1164,7 +1164,8 @@ test('server enforces sessions, roles, doctor scope and audit masking', async t 
   assert.equal((await request(`/api/appointments/${firstAppointmentId}/payment`, { method: 'PATCH', cookie: receptionist.cookie, body: JSON.stringify({ paymentStatus: 'Unpaid' }) })).response.status, 200);
   assert.equal((await request(`/api/appointments/${firstAppointmentId}/payment`, { method: 'PATCH', cookie: receptionist.cookie, body: JSON.stringify({ amountPaisa: 1 }) })).response.status, 200);
   assert.equal((await request(`/api/appointments/${firstAppointmentId}/payment`, { method: 'PATCH', cookie: receptionist.cookie, body: JSON.stringify({ amountPaisa: 2 }) })).response.status, 409);
-  assert.equal((await request(`/api/appointments/${firstAppointmentId}/payment`, { method: 'PATCH', cookie: receptionist.cookie, body: JSON.stringify({ paymentMode: 'Online' }) })).response.status, 403);
+  assert.equal((await request(`/api/appointments/${firstAppointmentId}/payment`, { method: 'PATCH', cookie: receptionist.cookie, body: JSON.stringify({ paymentMode: 'Online' }) })).response.status, 200);
+  assert.equal((await request(`/api/appointments/${firstAppointmentId}/payment`, { method: 'PATCH', cookie: receptionist.cookie, body: JSON.stringify({ paymentMode: 'POS' }) })).response.status, 200);
   assert.equal((await request(`/api/appointments/${firstAppointmentId}`, { method: 'PATCH', cookie: receptionist.cookie, body: JSON.stringify({ status: 'Cancelled' }) })).response.status, 403);
   const managerDashboard = await request('/api/dashboard', { cookie: manager.cookie });
   assert.equal(managerDashboard.body.visits[0].area, '');
@@ -1490,7 +1491,7 @@ test('server enforces sessions, roles, doctor scope and audit masking', async t 
     && JSON.parse(row.detailsJson || '{}').after?.amountPaisa === 12000);
   assert.ok(paymentAudit);
   assert.deepEqual(JSON.parse(paymentAudit.detailsJson), {
-    before: { amountPaisa: 1, paymentMode: 'Cash', paymentStatus: 'Unpaid', clubSharePaisa: 0 },
+    before: { amountPaisa: 1, paymentMode: 'POS', paymentStatus: 'Unpaid', clubSharePaisa: 0 },
     after: { amountPaisa: 12000, paymentMode: 'POS', paymentStatus: 'Paid', clubSharePaisa: 7000 }
   });
   const invoiceAudit = financialAudit.body.rows.find(row => row.action === 'invoice_created' && row.entity === 'appointment');

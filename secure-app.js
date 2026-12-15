@@ -341,14 +341,13 @@ function renderRowAction(view, row) {
   }
   if (['Appointments', 'Live queue'].includes(view)) {
     const scheduleAction = currentUser.role === 'admin' ? `<button type="button" data-action="edit-appointment" data-id="${text(row.id)}" data-date="${text(row.date)}" data-time="${text(row.time)}" data-doctor="${text(row.doctorId || '')}" data-status="${text(row.status)}">Update appointment</button>` : '';
-    const paymentAction = currentUser.role === 'manager'
-      ? `<select aria-label="Update payment status for ${text(row.name)}" data-action="payment-status" data-id="${text(row.id)}"><option value="Paid" ${row.paymentStatus === 'Paid' ? 'selected' : ''}>Paid</option><option value="Unpaid" ${row.paymentStatus === 'Unpaid' ? 'selected' : ''}>Unpaid</option></select>`
-      : currentUser.role === 'admin' ? `<button type="button" data-action="edit-payment" data-id="${text(row.id)}" data-mode="${text(row.paymentMode)}" data-amount="${text(row.amountPaisa)}" data-payment-status="${text(row.paymentStatus)}">Correct payment</button>` : '';
+    const paymentAction = ['admin', 'manager'].includes(currentUser.role)
+      ? `<div class="payment-update-controls"><select aria-label="Update payment method for ${text(row.name)}" data-action="payment-mode" data-id="${text(row.id)}">${['Cash', 'Online', 'POS'].map(mode => `<option value="${mode}" ${row.paymentMode === mode ? 'selected' : ''}>${mode}</option>`).join('')}</select><select aria-label="Update payment status for ${text(row.name)}" data-action="payment-status" data-id="${text(row.id)}"><option value="Paid" ${row.paymentStatus === 'Paid' ? 'selected' : ''}>Paid</option><option value="Unpaid" ${row.paymentStatus === 'Unpaid' ? 'selected' : ''}>Unpaid</option></select></div>`
+      : '';
     return `${scheduleAction}${paymentAction}`;
   }
   if (view === 'Receipts') {
-    if (currentUser.role === 'manager') return `<select aria-label="Update payment status for ${text(row.patient)}" data-action="payment-status" data-id="${text(row.appointmentId)}"><option value="Paid" ${row.paymentStatus === 'Paid' ? 'selected' : ''}>Paid</option><option value="Unpaid" ${row.paymentStatus === 'Unpaid' ? 'selected' : ''}>Unpaid</option></select>`;
-    if (currentUser.role === 'admin') return `<button type="button" data-action="edit-payment" data-id="${text(row.appointmentId)}" data-mode="${text(row.paymentMode)}" data-amount="${text(row.amountPaisa)}" data-payment-status="${text(row.paymentStatus)}">Correct payment</button>`;
+    if (['admin', 'manager'].includes(currentUser.role)) return `<div class="payment-update-controls"><select aria-label="Update payment method for ${text(row.patient)}" data-action="payment-mode" data-id="${text(row.appointmentId)}">${['Cash', 'Online', 'POS'].map(mode => `<option value="${mode}" ${row.paymentMode === mode ? 'selected' : ''}>${mode}</option>`).join('')}</select><select aria-label="Update payment status for ${text(row.patient)}" data-action="payment-status" data-id="${text(row.appointmentId)}"><option value="Paid" ${row.paymentStatus === 'Paid' ? 'selected' : ''}>Paid</option><option value="Unpaid" ${row.paymentStatus === 'Unpaid' ? 'selected' : ''}>Unpaid</option></select></div>`;
   }
   if (view === 'Patients') return `<button type="button" data-action="edit-patient" data-id="${text(row.id)}" data-name="${text(row.name)}" data-phone="${text(row.phone)}" data-age="${text(row.age ?? '')}" data-condition="${text(row.condition)}">Correct</button>`;
   if (view === 'Membership requests') return `<button type="button" data-action="assign-membership" data-id="${text(row.id)}" data-name="${text(row.name)}">Assign admin ID</button>`;
@@ -1098,7 +1097,11 @@ function renderWorkspace(view, data) {
     else if (element.dataset.action === 'update-patient-status') element.addEventListener('change', () => updatePatientAppointmentStatus(element));
     else if (element.dataset.action === 'update-attendance') element.addEventListener('change', () => updateAppointmentAttendance(element));
     else if (element.dataset.action === 'update-patient-hr-details') element.addEventListener('change', () => updatePatientHrDetails(element));
-    else if (element.tagName === 'SELECT') element.addEventListener('change', () => element.dataset.action === 'payment-status' ? updatePaymentStatus(element.dataset.id, element.value, view) : updateTask(element.dataset.id, element.value));
+    else if (element.tagName === 'SELECT') element.addEventListener('change', () => element.dataset.action === 'payment-status'
+      ? updatePaymentStatus(element.dataset.id, element.value, view)
+      : element.dataset.action === 'payment-mode'
+        ? updatePaymentMode(element.dataset.id, element.value, view)
+        : updateTask(element.dataset.id, element.value));
     else if (element.dataset.action === 'update-session') element.addEventListener('change', () => updateSessionNumber(element, view));
     else if (element.dataset.action === 'update-prescribed-sessions') element.addEventListener('change', () => updatePrescribedSessions(element, view));
     else element.addEventListener('click', () => handleWorkspaceAction(element, view));
@@ -1338,6 +1341,17 @@ async function updatePaymentStatus(id, paymentStatus, view) {
     await api(`/api/appointments/${encodeURIComponent(id)}/payment`, { method: 'PATCH', body: JSON.stringify({ paymentStatus }) });
     await openWorkspace(view);
     showToast('Payment status updated.');
+  } catch (error) {
+    showToast(error.message);
+    await openWorkspace(view);
+  }
+}
+
+async function updatePaymentMode(id, paymentMode, view) {
+  try {
+    await api(`/api/appointments/${encodeURIComponent(id)}/payment`, { method: 'PATCH', body: JSON.stringify({ paymentMode }) });
+    await openWorkspace(view);
+    showToast(`Payment method changed to ${paymentMode}.`);
   } catch (error) {
     showToast(error.message);
     await openWorkspace(view);

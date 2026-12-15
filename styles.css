@@ -55,3 +55,4 @@
 .historical-record-field{display:flex;gap:5px;color:#71838b;font-size:9px;overflow-wrap:anywhere}
 .historical-record-field b{flex:none;color:#526974;font-weight:600}
 .historical-record-source{display:block;margin-top:8px;color:#9aa5aa;font-size:8px}
+.payment-update-controls{display:flex;flex-direction:column;gap:5px}.payment-update-controls select{min-width:92px}

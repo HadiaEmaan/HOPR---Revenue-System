@@ -2745,7 +2745,9 @@ async function routeApi(request, response, url) {
   if (paymentMatch && request.method === 'PATCH') {
     if (!requireRole(user, ['admin', 'manager'])) return sendJson(response, 403, { error: 'Payment updates are limited to clinic managers and Head / Admin.' });
     const body = await jsonBody(request, 1000);
-    const allowedKeys = user.role === 'admin' ? ['paymentMode', 'paymentStatus', 'amountPaisa', 'clubSharePaisa'] : ['paymentStatus', 'amountPaisa'];
+    const allowedKeys = user.role === 'admin'
+      ? ['paymentMode', 'paymentStatus', 'amountPaisa', 'clubSharePaisa']
+      : ['paymentMode', 'paymentStatus', 'amountPaisa'];
     if (Object.keys(body).some(key => !allowedKeys.includes(key))) {
       return sendJson(response, 403, { error: user.role === 'admin' ? 'Only payment method, status, amount, and club share can be changed here.' : 'Clinic managers can only change payment status or edit the amount once.' });
     }
@@ -2757,9 +2759,13 @@ async function routeApi(request, response, url) {
       return sendJson(response, 400, { error: 'Choose a valid payment status and amount.' });
     }
     const paymentBefore = await db.prepare(`SELECT amount_paisa AS amountPaisa, payment_mode AS paymentMode,
-      payment_status AS paymentStatus, club_share_paisa AS clubSharePaisa
+      payment_status AS paymentStatus, club_share_paisa AS clubSharePaisa,
+      amount_manager_updated AS amountManagerUpdated
       FROM payments WHERE appointment_id = ? LIMIT 1`).get(paymentMatch[1]);
     if (!paymentBefore) return sendJson(response, 404, { error: 'Payment record not found.' });
+    if (user.role === 'manager' && amountPaisa !== null && paymentBefore.amountManagerUpdated) {
+      return sendJson(response, 409, { error: 'Clinic managers can edit the payment amount only once. Ask Head / Admin to correct it.' });
+    }
     const nextAmountPaisa = amountPaisa ?? paymentBefore.amountPaisa;
     const nextPaymentStatus = paymentStatus || paymentBefore.paymentStatus;
     const invoice = await db.prepare('SELECT subtotal_paisa AS subtotalPaisa FROM invoices WHERE appointment_id = ?').get(paymentMatch[1]);
@@ -2769,23 +2775,16 @@ async function routeApi(request, response, url) {
     }
     await db.exec('BEGIN IMMEDIATE');
     try {
-      const result = user.role === 'manager' && amountPaisa !== null
-        ? await db.prepare(`UPDATE payments SET
-            payment_status = COALESCE(NULLIF(?, ''), payment_status),
-            amount_paisa = ?, amount_manager_updated = 1
-            WHERE appointment_id = ? AND amount_manager_updated = 0`).run(paymentStatus || '', amountPaisa, paymentMatch[1])
-        : await db.prepare(`UPDATE payments SET
+      const result = await db.prepare(`UPDATE payments SET
             payment_mode = COALESCE(NULLIF(?, ''), payment_mode),
             payment_status = COALESCE(NULLIF(?, ''), payment_status),
             amount_paisa = COALESCE(?, amount_paisa),
-            club_share_paisa = COALESCE(?, club_share_paisa)
-            WHERE appointment_id = ?`).run(paymentMode || '', paymentStatus || '', amountPaisa, clubSharePaisa, paymentMatch[1]);
+            club_share_paisa = COALESCE(?, club_share_paisa),
+            amount_manager_updated = CASE WHEN ? = 1 AND ? IS NOT NULL THEN 1 ELSE amount_manager_updated END
+            WHERE appointment_id = ?`).run(paymentMode || '', paymentStatus || '', amountPaisa, clubSharePaisa,
+              user.role === 'manager' ? 1 : 0, amountPaisa, paymentMatch[1]);
       if (!result.changes) {
         await db.exec('ROLLBACK');
-        if (user.role === 'manager' && amountPaisa !== null) {
-          const payment = await db.prepare('SELECT amount_manager_updated AS amountManagerUpdated FROM payments WHERE appointment_id = ?').get(paymentMatch[1]);
-          if (payment?.amountManagerUpdated) return sendJson(response, 409, { error: 'Clinic managers can edit the payment amount only once. Ask Head / Admin to correct it.' });
-        }
         return sendJson(response, 404, { error: 'Payment record not found.' });
       }
       if (nextPaymentStatus === 'Paid') {
@@ -2795,13 +2794,17 @@ async function routeApi(request, response, url) {
       const paymentAfter = await db.prepare(`SELECT amount_paisa AS amountPaisa, payment_mode AS paymentMode,
         payment_status AS paymentStatus, club_share_paisa AS clubSharePaisa
         FROM payments WHERE appointment_id = ? LIMIT 1`).get(paymentMatch[1]);
-      const auditAction = user.role === 'manager' && amountPaisa !== null
-        ? 'manager_payment_amount_updated'
-        : body.clubSharePaisa !== undefined && Object.keys(body).length === 1
+      const auditAction = body.clubSharePaisa !== undefined && Object.keys(body).length === 1
           ? 'club_share_updated'
           : 'payment_updated';
+      const auditedBefore = {
+        amountPaisa: paymentBefore.amountPaisa,
+        paymentMode: paymentBefore.paymentMode,
+        paymentStatus: paymentBefore.paymentStatus,
+        clubSharePaisa: paymentBefore.clubSharePaisa
+      };
       await audit(user.id, auditAction, 'appointment', paymentMatch[1], {
-        before: paymentBefore,
+        before: auditedBefore,
         after: paymentAfter
       });
       await db.exec('COMMIT');
