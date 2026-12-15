@@ -1692,7 +1692,7 @@ let resolvedMembershipId = '';
 function resetMemberLookup() {
   resolvedMembershipId = '';
   const form = $('#checkinForm');
-  for (const fieldName of ['name', 'phone', 'age']) {
+  for (const fieldName of ['name', 'phone']) {
     form.elements[fieldName].readOnly = false;
     form.elements[fieldName].value = '';
   }
@@ -1741,10 +1741,9 @@ async function lookupGymkhanaMember() {
     resolvedMembershipId = membershipId;
     form.elements.name.value = result.member.name;
     form.elements.phone.value = result.member.phone;
-    form.elements.age.value = result.member.age ?? '';
     form.elements.sessionsPrescribed.value = result.member.sessionsPrescribed ?? '';
     form.elements.sessionsPrescribed.readOnly = true;
-    for (const fieldName of ['name', 'phone', 'age']) form.elements[fieldName].readOnly = true;
+    for (const fieldName of ['name', 'phone']) form.elements[fieldName].readOnly = true;
     populateExistingPackageOptions(result.packages || []);
     form.elements.visit.value = 'Follow-up';
     const visits = result.visits.map(visit => `<div class="member-history-row"><span>${text(visit.date)} · ${text(visit.time)}</span><span>${text(visit.visit)}</span><span>${text(visit.doctor)}</span><span>${text(statusLabel(visit.status))}</span></div>`).join('');
@@ -1752,7 +1751,7 @@ async function lookupGymkhanaMember() {
   } catch (error) {
     if (sequence !== memberLookupSequence) return;
     resolvedMembershipId = '';
-    for (const fieldName of ['name', 'phone', 'age']) form.elements[fieldName].readOnly = false;
+    for (const fieldName of ['name', 'phone']) form.elements[fieldName].readOnly = false;
     form.elements.sessionsPrescribed.readOnly = false;
     if (error.status === 404) panel.innerHTML = '<div class="member-history-empty">No existing member found. Enter the new member details below.</div>';
     else panel.innerHTML = `<div class="member-history-empty member-lookup-error">${text(error.message)}</div>`;
