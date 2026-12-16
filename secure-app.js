@@ -1031,14 +1031,9 @@ function loadAssessmentPdf(dialog) {
 }
 
 function printAssessmentPdf(dialog) {
-  try {
-    const pdfWindow = dialog.querySelector('.assessment-pdf-frame').contentWindow;
-    if (!pdfWindow) throw new Error('The assessment preview is not ready yet.');
-    pdfWindow.focus();
-    pdfWindow.print();
-  } catch (error) {
-    showToast(error.message || 'Unable to open the print dialog.');
-  }
+  const pdfUrl = `/api/appointments/${encodeURIComponent(dialog.assessmentState.appointmentId)}/assessment.pdf`;
+  window.open(pdfUrl, '_blank', 'noopener');
+  showToast("Assessment PDF opened in a new tab. Use the PDF viewer's print button to print it.");
 }
 
 async function openAssessmentPreview(appointmentId) {

@@ -893,7 +893,7 @@ async function generateAssessmentPdf(appointmentNumber, answers) {
   if (!fs.existsSync(assessmentTemplatePath)) throw new Error('The patient assessment PDF template is missing.');
   const document = await PDFDocument.load(fs.readFileSync(assessmentTemplatePath));
   const font = await document.embedFont(StandardFonts.Helvetica);
-  const fontSize = 8;
+  const fontSize = 9;
   const lineHeight = 10;
   const layouts = {
     patientName: { page: 0, x: 165, y: 612, bottom: 602, maxWidth: 405 },
@@ -1767,7 +1767,7 @@ async function buildMonthlyFootfallWorkbook(month) {
 
 function contentSecurityHeaders() {
   return {
-    'Content-Security-Policy': "default-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; script-src 'self' https://vercel.live https://*.vercel.live; img-src 'self' data:; connect-src 'self' https://vercel.live https://*.vercel.live wss://*.vercel.live; frame-src https://vercel.live https://*.vercel.live; base-uri 'self'; form-action 'self'; frame-ancestors 'none'",
+    'Content-Security-Policy': "default-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; script-src 'self' https://vercel.live https://*.vercel.live; img-src 'self' data:; connect-src 'self' https://vercel.live https://*.vercel.live wss://*.vercel.live; frame-src 'self' https://vercel.live https://*.vercel.live; base-uri 'self'; form-action 'self'; frame-ancestors 'none'",
     'Referrer-Policy': 'same-origin',
     'X-Frame-Options': 'DENY',
     'Permissions-Policy': 'camera=(), microphone=(), geolocation=()'

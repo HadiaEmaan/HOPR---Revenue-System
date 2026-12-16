@@ -994,6 +994,7 @@ test('server enforces sessions, roles, doctor scope and audit masking', async t 
   const indexPage = await fetch(`${baseUrl}/`);
   assert.equal(indexPage.status, 200);
   assert.equal(indexPage.headers.get('cache-control'), 'no-cache');
+  assert.match(indexPage.headers.get('content-security-policy'), /frame-src 'self'/, 'the assessment PDF preview should be allowed to load in a same-origin frame');
   const indexPageSource = await indexPage.text();
   assert.match(indexPageSource, /secure-app\.js\?v=patient-history-xlsx-restore-20261204c/, 'the latest patient history import and restore code should load as a fresh client bundle');
   assert.match(indexPageSource, /id="packageSelection" name="packageSelection"/, 'check-in should capture explicit package purchases');
@@ -1048,7 +1049,7 @@ test('server enforces sessions, roles, doctor scope and audit masking', async t 
   assert.match(assessmentUiSource, /data-action="print-assessment-pdf"/);
   assert.match(assessmentUiSource, /data-action="print-assessment"/);
   assert.match(assessmentUiSource, /Edit form/);
-  assert.match(assessmentUiSource, /pdfWindow\.print\(\)/, 'assessment printing should use the PDF viewer to print every page');
+  assert.match(assessmentUiSource, /window\.open\(pdfUrl, '_blank', 'noopener'\)/, 'assessment printing should open the full PDF without accessing the browser PDF viewer frame');
   assert.match(assessmentUiSource, /closeMobileNavigation\(\);[\s\S]*const section = button\.dataset\.section/, 'selecting a navigation item should close the mobile sidebar');
   assert.match(assessmentUiSource, /setAttribute\('aria-expanded', String\(isOpen\)\)/, 'the mobile navigation toggle should expose its expanded state');
   const dailyFootfall = await request(`/api/workspace?view=Footfall&date=${clinicToday}`, { cookie: gymkhana.cookie });
