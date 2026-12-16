@@ -7,11 +7,25 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const net = require('node:net');
+const { inflateSync } = require('node:zlib');
 const { spawn, spawnSync } = require('node:child_process');
 const { DatabaseSync } = require('node:sqlite');
 const { PDFDocument } = require('pdf-lib');
 const ExcelJS = require('exceljs');
 const { parsePatientWorkbook } = require('./patient-history-import');
+
+function pdfPageHasText(document, pageIndex, text) {
+  const contents = document.getPages()[pageIndex].node.Contents();
+  const streams = contents.asArray ? contents.asArray() : [contents];
+  const encodedText = Buffer.from(text).toString('hex').toLowerCase();
+  return streams.some(reference => {
+    const stream = typeof reference.getContents === 'function' ? reference : document.context.lookup(reference);
+    const content = stream.dict.toString().includes('/FlateDecode')
+      ? inflateSync(stream.getContents())
+      : stream.getContents();
+    return content.toString('latin1').toLowerCase().includes(encodedText);
+  });
+}
 
 test('patient history parsing preserves sheet dates and fills blank spreadsheet cells', async () => {
   const workbook = new ExcelJS.Workbook();
@@ -931,7 +945,15 @@ test('server enforces sessions, roles, doctor scope and audit masking', async t 
     presentingComplaint: 'Lower back pain',
     currentSymptoms: 'Persistent symptom detail. '.repeat(250),
     painSeverity: '7',
-    treatmentPlan: 'Manual therapy and graded strengthening.'
+    aggravatingFactors: 'TRIGGER FACTORS',
+    activeRom: 'ACTIVE ROM',
+    passiveRom: 'PASSIVE ROM',
+    muscleStrengthMmt: 'MMT',
+    specialTests: 'SPECIAL TESTS',
+    provisionalDiagnosis: 'DIAGNOSIS',
+    treatmentPlan: 'TREATMENT PLAN',
+    homeExercisePlan: 'HOME EXERCISE',
+    adviceEducation: 'ADVICE'
   };
   const savedAssessment = await request(`/api/appointments/${firstAppointmentId}/assessment`, {
     method: 'PUT', cookie: doctorA.cookie, body: JSON.stringify({ answers })
@@ -945,8 +967,15 @@ test('server enforces sessions, roles, doctor scope and audit masking', async t 
   assert.match(assessmentPdf.headers.get('content-type'), /application\/pdf/);
   const assessmentPdfBuffer = Buffer.from(await assessmentPdf.arrayBuffer());
   assert.equal(assessmentPdfBuffer.subarray(0, 5).toString(), '%PDF-');
-  assert.ok((await PDFDocument.load(assessmentPdfBuffer)).getPageCount() > 4, 'long answers should continue onto an additional page');
-  assert.equal((await request(`/api/appointments/${firstAppointmentId}/assessment`, { cookie: adminCookie })).body.answers.treatmentPlan, 'Manual therapy and graded strengthening.');
+  const generatedAssessmentPdf = await PDFDocument.load(assessmentPdfBuffer);
+  assert.ok(generatedAssessmentPdf.getPageCount() > 4, 'long answers should continue onto an additional page');
+  assert.ok(pdfPageHasText(generatedAssessmentPdf, 0, 'Private Person One'), 'demographic answers should appear on the first template page');
+  assert.ok(pdfPageHasText(generatedAssessmentPdf, 1, 'TRIGGER FACTORS'), 'page-two answers should appear on the second template page');
+  assert.ok(pdfPageHasText(generatedAssessmentPdf, 2, 'ACTIVE ROM'), 'ROM answers should appear on the third template page');
+  for (const answer of ['SPECIAL TESTS', 'DIAGNOSIS', 'TREATMENT PLAN', 'HOME EXERCISE', 'ADVICE']) {
+    assert.ok(pdfPageHasText(generatedAssessmentPdf, 3, answer), `${answer} should appear in its field on the final template page`);
+  }
+  assert.equal((await request(`/api/appointments/${firstAppointmentId}/assessment`, { cookie: adminCookie })).body.answers.treatmentPlan, 'TREATMENT PLAN');
   assert.equal((await request(`/api/appointments/${firstAppointmentId}/assessment`, {
     method: 'PUT', cookie: manager.cookie, body: JSON.stringify({ answers: { ...answers, treatmentPlan: 'Manager correction.' } })
   })).body.status, 'Draft');

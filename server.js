@@ -893,36 +893,36 @@ async function generateAssessmentPdf(appointmentNumber, answers) {
   if (!fs.existsSync(assessmentTemplatePath)) throw new Error('The patient assessment PDF template is missing.');
   const document = await PDFDocument.load(fs.readFileSync(assessmentTemplatePath));
   const font = await document.embedFont(StandardFonts.Helvetica);
-  const fontSize = 9;
-  const lineHeight = 10;
+  const fontSize = 11;
+  const lineHeight = 12;
   const layouts = {
-    patientName: { page: 0, x: 165, y: 612, bottom: 602, maxWidth: 405 },
-    age: { page: 0, x: 115, y: 598, bottom: 588, maxWidth: 455 },
-    gender: { page: 0, x: 135, y: 584, bottom: 574, maxWidth: 435 },
-    contactNumber: { page: 0, x: 155, y: 570, bottom: 560, maxWidth: 415 },
-    assessmentDate: { page: 0, x: 165, y: 557, bottom: 547, maxWidth: 405 },
-    presentingComplaint: { page: 0, x: 34, y: 495, bottom: 470, maxWidth: 540 },
-    currentSymptoms: { page: 0, x: 34, y: 412, bottom: 374, maxWidth: 540 },
-    painSeverity: { page: 0, x: 34, y: 315, bottom: 264, maxWidth: 540 },
-    aggravatingFactors: { page: 0, x: 34, y: 205, bottom: 167, maxWidth: 540 },
-    relievingFactors: { page: 0, x: 34, y: 108, bottom: 80, maxWidth: 540 },
-    sleepNightPain: { page: 1, x: 34, y: 679, bottom: 649, maxWidth: 540 },
-    previousInjuriesSurgeries: { page: 1, x: 34, y: 590, bottom: 564, maxWidth: 540 },
-    comorbidConditions: { page: 1, x: 34, y: 504, bottom: 482, maxWidth: 540 },
-    currentMedications: { page: 1, x: 34, y: 423, bottom: 394, maxWidth: 540 },
-    allergies: { page: 1, x: 34, y: 335, bottom: 314, maxWidth: 540 },
-    posture: { page: 1, x: 34, y: 255, bottom: 236, maxWidth: 540 },
-    gait: { page: 1, x: 34, y: 175, bottom: 156, maxWidth: 540 },
-    swellingDeformity: { page: 1, x: 34, y: 96, bottom: 80, maxWidth: 540 },
-    observation: { page: 2, x: 34, y: 679, bottom: 654, maxWidth: 540 },
-    activeRom: { page: 2, x: 34, y: 596, bottom: 574, maxWidth: 540 },
-    passiveRom: { page: 2, x: 34, y: 516, bottom: 493, maxWidth: 540 },
-    muscleStrengthMmt: { page: 2, x: 34, y: 435, bottom: 412, maxWidth: 540 },
-    specialTests: { page: 2, x: 34, y: 354, bottom: 333, maxWidth: 540 },
-    provisionalDiagnosis: { page: 2, x: 34, y: 277, bottom: 253, maxWidth: 540 },
-    treatmentPlan: { page: 2, x: 34, y: 198, bottom: 165, maxWidth: 540 },
-    homeExercisePlan: { page: 2, x: 34, y: 109, bottom: 82, maxWidth: 540 },
-    adviceEducation: { page: 3, x: 34, y: 688, bottom: 632, maxWidth: 540 }
+    patientName: { page: 0, x: 150, y: 327, bottom: 326, maxWidth: 420 },
+    age: { page: 0, x: 100, y: 313, bottom: 312, maxWidth: 470 },
+    gender: { page: 0, x: 120, y: 299, bottom: 298, maxWidth: 450 },
+    contactNumber: { page: 0, x: 140, y: 285, bottom: 284, maxWidth: 430 },
+    assessmentDate: { page: 0, x: 150, y: 272, bottom: 271, maxWidth: 420 },
+    presentingComplaint: { page: 0, x: 34, y: 207, bottom: 194, maxWidth: 530 },
+    currentSymptoms: { page: 0, x: 34, y: 124, bottom: 111, maxWidth: 530 },
+    painSeverity: { page: 1, x: 34, y: 680, bottom: 667, maxWidth: 530 },
+    aggravatingFactors: { page: 1, x: 34, y: 570, bottom: 556, maxWidth: 530 },
+    relievingFactors: { page: 1, x: 34, y: 473, bottom: 460, maxWidth: 530 },
+    sleepNightPain: { page: 1, x: 34, y: 386, bottom: 373, maxWidth: 530 },
+    previousInjuriesSurgeries: { page: 1, x: 34, y: 298, bottom: 285, maxWidth: 530 },
+    comorbidConditions: { page: 1, x: 34, y: 212, bottom: 199, maxWidth: 530 },
+    currentMedications: { page: 1, x: 34, y: 131, bottom: 118, maxWidth: 530 },
+    allergies: { page: 2, x: 34, y: 680, bottom: 667, maxWidth: 530 },
+    posture: { page: 2, x: 34, y: 601, bottom: 588, maxWidth: 530 },
+    gait: { page: 2, x: 34, y: 522, bottom: 509, maxWidth: 530 },
+    swellingDeformity: { page: 2, x: 34, y: 443, bottom: 430, maxWidth: 530 },
+    observation: { page: 2, x: 34, y: 366, bottom: 353, maxWidth: 530 },
+    activeRom: { page: 2, x: 34, y: 282, bottom: 255, maxWidth: 530 },
+    passiveRom: { page: 2, x: 34, y: 203, bottom: 190, maxWidth: 530 },
+    muscleStrengthMmt: { page: 2, x: 34, y: 122, bottom: 109, maxWidth: 530 },
+    specialTests: { page: 3, x: 34, y: 680, bottom: 667, maxWidth: 530 },
+    provisionalDiagnosis: { page: 3, x: 34, y: 603, bottom: 590, maxWidth: 530 },
+    treatmentPlan: { page: 3, x: 34, y: 524, bottom: 511, maxWidth: 530 },
+    homeExercisePlan: { page: 3, x: 34, y: 435, bottom: 412, maxWidth: 530 },
+    adviceEducation: { page: 3, x: 34, y: 353, bottom: 326, maxWidth: 530 }
   };
   const overflowSections = [];
   for (const [key, label] of assessmentFields) {
