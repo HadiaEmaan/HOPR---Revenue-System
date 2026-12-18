@@ -944,9 +944,9 @@ function showAssessmentEditor(data) {
   dialog.innerHTML = `<div class="assessment-dialog-header"><div><p class="eyebrow">NEW PATIENT ASSESSMENT · APPOINTMENT #${text(data.appointment.appointmentNumber)}</p><h2>Patient history & assessment</h2><p class="assessment-appointment-meta">${text(data.appointment.patientName)} · ${text(data.appointment.appointmentDate)} · ${text(data.appointment.membershipId || 'No membership ID')}</p></div><button class="icon-button" type="button" data-action="close-assessment" aria-label="Close assessment">×</button></div>
     <div class="assessment-editor-pane" ${startInPreview ? 'hidden' : ''}><div class="assessment-toolbar"><span>Changes save automatically</span><span id="assessmentSaveState" role="status" aria-live="polite">${data.status === 'Submitted' ? 'Submitted' : 'Draft · not saved'}</span></div>
       <div class="assessment-fields">${assessmentFormFields.map(field => `<label class="assessment-field" for="assessment-${field[0]}"><span>${text(field[1])}</span>${assessmentControl(field, data.answers[field[0]])}</label>`).join('')}</div>
-      <div class="assessment-actions"><button class="button secondary-button" type="button" data-action="preview-assessment">Save &amp; preview PDF</button><button class="button primary-button" type="button" data-action="submit-assessment" ${currentUser.role === 'doctor' ? '' : 'hidden'}>Submit assessment</button></div>
+      <div class="assessment-actions"><button class="button secondary-button" type="button" data-action="preview-assessment">Save &amp; preview Word file</button><button class="button primary-button" type="button" data-action="submit-assessment" ${currentUser.role === 'doctor' ? '' : 'hidden'}>Submit assessment</button></div>
     </div>
-    <div class="assessment-preview-pane" ${startInPreview ? '' : 'hidden'}><div class="assessment-preview-toolbar"><button class="button secondary-button" type="button" data-action="edit-assessment">Edit form</button><span class="assessment-preview-status">${data.status === 'Submitted' ? 'Submitted assessment' : 'Saved draft'}</span><a class="button secondary-button" data-action="open-assessment-pdf" target="_blank" rel="noopener noreferrer">Open full PDF</a><button class="button secondary-button" type="button" data-action="print-assessment-pdf" disabled>Print</button><button class="button primary-button" type="button" data-action="submit-assessment" ${currentUser.role === 'doctor' && data.status !== 'Submitted' ? '' : 'hidden'}>Submit assessment</button></div><iframe title="Filled patient assessment PDF" class="assessment-pdf-frame"></iframe></div>`;
+    <div class="assessment-preview-pane" ${startInPreview ? '' : 'hidden'}><div class="assessment-preview-toolbar"><button class="button secondary-button" type="button" data-action="edit-assessment">Edit form</button><span class="assessment-preview-status">${data.status === 'Submitted' ? 'Submitted assessment' : 'Saved draft'}</span><a class="button secondary-button" data-action="open-assessment-document" target="_blank" rel="noopener noreferrer">Open Word file</a><button class="button secondary-button" type="button" data-action="print-assessment-document" disabled>Print</button><button class="button primary-button" type="button" data-action="submit-assessment" ${currentUser.role === 'doctor' && data.status !== 'Submitted' ? '' : 'hidden'}>Submit assessment</button></div><iframe title="Filled patient assessment preview" class="assessment-document-frame"></iframe></div>`;
   dialog.assessmentState = { appointmentId: data.appointment.id, revision: 0, savedRevision: data.hasAssessment ? 0 : -1, timer: null, inFlight: null, status: data.status };
   document.body.append(dialog);
   const closeButton = dialog.querySelector('[data-action="close-assessment"]');
@@ -988,13 +988,13 @@ function showAssessmentEditor(data) {
     const previewPane = dialog.querySelector('.assessment-preview-pane');
     dialog.querySelector('.assessment-editor-pane').hidden = true;
     previewPane.hidden = false;
-    loadAssessmentPdf(dialog);
+    loadAssessmentDocument(dialog);
   }));
   dialog.querySelectorAll('[data-action="edit-assessment"]').forEach(button => button.addEventListener('click', () => {
     dialog.querySelector('.assessment-preview-pane').hidden = true;
     dialog.querySelector('.assessment-editor-pane').hidden = false;
   }));
-  dialog.querySelector('[data-action="print-assessment-pdf"]').addEventListener('click', () => printAssessmentPdf(dialog));
+  dialog.querySelector('[data-action="print-assessment-document"]').addEventListener('click', () => printAssessmentDocument(dialog));
   dialog.querySelectorAll('[data-action="submit-assessment"]').forEach(button => button.addEventListener('click', async () => {
     if (currentUser.role !== 'doctor') return;
     if (!await saveAssessmentState(dialog)) return;
@@ -1010,30 +1010,29 @@ function showAssessmentEditor(data) {
       dialog.querySelectorAll('[data-action="submit-assessment"]').forEach(submit => { submit.hidden = true; });
       dialog.querySelector('.assessment-preview-pane').hidden = false;
       dialog.querySelector('.assessment-editor-pane').hidden = true;
-      loadAssessmentPdf(dialog);
+      loadAssessmentDocument(dialog);
       showToast('Assessment submitted.');
     } catch (error) {
       setAssessmentSaveState(dialog, `Submit failed: ${error.message}`);
     }
   }));
-  if (startInPreview) loadAssessmentPdf(dialog);
+  if (startInPreview) loadAssessmentDocument(dialog);
   dialog.showModal();
 }
 
-function loadAssessmentPdf(dialog) {
-  const frame = dialog.querySelector('.assessment-pdf-frame');
-  const printButton = dialog.querySelector('[data-action="print-assessment-pdf"]');
-  const pdfUrl = `/api/appointments/${encodeURIComponent(dialog.assessmentState.appointmentId)}/assessment.pdf`;
+function loadAssessmentDocument(dialog) {
+  const frame = dialog.querySelector('.assessment-document-frame');
+  const printButton = dialog.querySelector('[data-action="print-assessment-document"]');
+  const baseUrl = `/api/appointments/${encodeURIComponent(dialog.assessmentState.appointmentId)}/assessment`;
   printButton.disabled = true;
   frame.onload = () => { printButton.disabled = false; };
-  dialog.querySelector('[data-action="open-assessment-pdf"]').href = pdfUrl;
-  frame.src = `${pdfUrl}#toolbar=1&navpanes=0`;
+  dialog.querySelector('[data-action="open-assessment-document"]').href = `${baseUrl}.docx`;
+  frame.src = `${baseUrl}.preview`;
 }
 
-function printAssessmentPdf(dialog) {
-  const pdfUrl = `/api/appointments/${encodeURIComponent(dialog.assessmentState.appointmentId)}/assessment.pdf`;
-  window.open(pdfUrl, '_blank', 'noopener');
-  showToast("Assessment PDF opened in a new tab. Use the PDF viewer's print button to print it.");
+function printAssessmentDocument(dialog) {
+  const printUrl = `/api/appointments/${encodeURIComponent(dialog.assessmentState.appointmentId)}/assessment.print`;
+  window.open(printUrl, '_blank', 'noopener');
 }
 
 async function openAssessmentPreview(appointmentId) {

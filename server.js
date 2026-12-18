@@ -7,6 +7,7 @@ const crypto = require('node:crypto');
 const { AsyncLocalStorage } = require('node:async_hooks');
 const { pathToFileURL } = require('node:url');
 const { createClient } = require('@libsql/client');
+const JSZip = require('jszip');
 const { PDFDocument, StandardFonts, rgb } = require('pdf-lib');
 const { parsePatientWorkbook } = require('./patient-history-import');
 const { clearClinicTables } = require('./clear-clinic-tables');
@@ -27,7 +28,8 @@ const bundledStaticFiles = new Map([
   ['gymkhana.png', require.resolve('./api/static/gymkhana.png')],
   ['invoice.png', require.resolve('./api/static/invoice.png')],
   ['clinic.jpeg', require.resolve('./api/static/clinic.jpeg')],
-  ['Patient History & Assessment Form.pdf', require.resolve('./api/static/Patient History & Assessment Form.pdf')]
+  ['Patient History & Assessment Form.pdf', require.resolve('./api/static/Patient History & Assessment Form.pdf')],
+  ['Patient History & Assessment Form.docx', require.resolve('./api/static/Patient History & Assessment Form.docx')]
 ]);
 const rootCandidates = [...new Set([
   __dirname,
@@ -959,6 +961,76 @@ async function generateAssessmentPdf(appointmentNumber, answers) {
     y -= 8;
   }
   return Buffer.from(await document.save());
+}
+
+function escapeAssessmentHtml(value) {
+  return String(value).replace(/[&<>"']/g, character => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  })[character]);
+}
+
+function escapeAssessmentXml(value) {
+  return String(value).replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/g, '')
+    .replace(/[&<>]/g, character => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;'
+    })[character]);
+}
+
+function assessmentWordRun(value) {
+  const runs = String(value).split(/\r?\n/).map(line =>
+    `<w:t xml:space="preserve">${escapeAssessmentXml(line || ' ')}</w:t>`
+  );
+  const content = runs.join('<w:br/>');
+  return `<w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:b w:val="0"/><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr>${content}</w:r>`;
+}
+
+async function generateAssessmentDocx(answers) {
+  const templatePath = bundledStaticFiles.get('Patient History & Assessment Form.docx');
+  if (!fs.existsSync(templatePath)) throw new Error('The patient assessment Word template is missing.');
+  const archive = await JSZip.loadAsync(fs.readFileSync(templatePath));
+  const documentFile = archive.file('word/document.xml');
+  if (!documentFile) throw new Error('The patient assessment Word template is invalid.');
+  let documentXml = await documentFile.async('string');
+  let tableIndex = 0;
+  const demographicLabels = ['Patient Name', 'Age', 'Gender', 'Contact no', 'Date of Assessment'];
+  documentXml = documentXml.replace(/<w:tbl\b[\s\S]*?<\/w:tbl>/g, tableXml => {
+    if (tableIndex === 0) {
+      tableIndex += 1;
+      return tableXml.replace(/<w:p\b[\s\S]*?<\/w:p>/g, paragraphXml => {
+        const demographicIndex = demographicLabels.findIndex(label => paragraphXml.toLowerCase().includes(`${label.toLowerCase()}:`));
+        if (demographicIndex < 0) return paragraphXml;
+        const [key] = assessmentFields[demographicIndex];
+        const label = demographicLabels[demographicIndex];
+        const value = answers[key];
+        if (!value) return paragraphXml;
+        const escapedLabel = label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const labelPattern = new RegExp(`(<w:t\\b[^>]*>${escapedLabel}:\\s*</w:t>)`, 'i');
+        return paragraphXml.replace(labelPattern, match => `${match}${assessmentWordRun(value)}`);
+      });
+    }
+
+    const field = assessmentFields[tableIndex + 4];
+    tableIndex += 1;
+    if (!field || !answers[field[0]]) return tableXml;
+    return tableXml.replace(/<w:p\b[\s\S]*?<\/w:p>/, paragraphXml =>
+      paragraphXml.replace('</w:p>', `${assessmentWordRun(answers[field[0]])}</w:p>`)
+    );
+  });
+  if (tableIndex !== 23) throw new Error('The patient assessment Word template has an unexpected layout.');
+  archive.file('word/document.xml', documentXml);
+  return archive.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+}
+
+function generateAssessmentHtml(appointmentNumber, answers, autoPrint = false) {
+  const demographics = assessmentFields.slice(0, 5).map(([key, label]) =>
+    `<div class="demographic"><strong>${escapeAssessmentHtml(label)}</strong><div>${escapeAssessmentHtml(answers[key] || '')}</div></div>`
+  ).join('');
+  const fields = assessmentFields.slice(5).map(([key, label], index) =>
+    `<section class="field"><h2>${index + 2}. ${escapeAssessmentHtml(label)}</h2><div class="answer">${escapeAssessmentHtml(answers[key] || '')}</div></section>`
+  ).join('');
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Patient History &amp; Assessment - Appointment #${escapeAssessmentHtml(appointmentNumber)}</title><style>
+    *{box-sizing:border-box}body{max-width:210mm;margin:0 auto;padding:16px;color:#162a3a;font:11pt/1.45 Arial,sans-serif}h1{margin:0 0 5mm;text-align:center;color:#103c68;font-size:18pt}.appointment{text-align:center;margin:0 0 7mm;color:#536674;font-size:10pt}.demographics{border:1.5px solid #222;margin-bottom:6mm}.demographic{display:grid;grid-template-columns:minmax(42mm,1fr) 2fr;gap:4mm;min-height:9mm;padding:2mm 3mm;border-bottom:1px solid #bbb}.demographic:last-child{border-bottom:0}.field{margin:0 0 5mm;break-inside:avoid;page-break-inside:avoid}.field h2{margin:0 0 2mm;font-size:11pt}.answer{min-height:10mm;padding:2.5mm 3mm;border:1px solid #222;white-space:pre-wrap;overflow-wrap:anywhere}.print-action{position:fixed;top:12px;right:12px;padding:9px 16px;border:0;border-radius:4px;background:#103c68;color:white;font:600 10pt Arial;cursor:pointer}@media screen{body{margin:20px auto;padding:16mm;box-shadow:0 2px 20px #0002;background:#fff}}@media print{@page{size:A4 portrait;margin:14mm}body{max-width:none;margin:0;padding:0}.print-action{display:none!important}.demographic,.answer{-webkit-print-color-adjust:exact;print-color-adjust:exact}}
+    </style></head><body><button class="print-action" type="button" onclick="window.print()">Print</button><h1>Patient History &amp; Assessment Form</h1><p class="appointment">Appointment #${escapeAssessmentHtml(appointmentNumber)}</p><div class="demographics">${demographics}</div>${fields}${autoPrint ? '<script>window.addEventListener("load",()=>window.print(),{once:true})</script>' : ''}</body></html>`;
 }
 
 function jsonBody(request, maxBytes = 12000) {
@@ -2362,7 +2434,7 @@ async function routeApi(request, response, url) {
     return workspace ? sendJson(response, 200, workspace) : sendJson(response, 403, { error: 'This workspace is not available to your role.' });
   }
 
-  const assessmentMatch = url.pathname.match(/^\/api\/appointments\/([A-Za-z0-9_-]+)\/assessment(\.pdf)?$/);
+  const assessmentMatch = url.pathname.match(/^\/api\/appointments\/([A-Za-z0-9_-]+)\/assessment(\.(?:pdf|docx|preview|print))?$/);
   if (assessmentMatch && ['GET', 'PUT', 'POST'].includes(request.method)) {
     if (!requireRole(user, ['admin', 'manager', 'doctor'])) return sendJson(response, 403, { error: 'Patient assessments are not available to your role.' });
     if (assessmentMatch[2] && request.method !== 'GET') return sendJson(response, 405, { error: 'Assessment PDFs are read-only.' });
@@ -2377,10 +2449,31 @@ async function routeApi(request, response, url) {
     if (user.role === 'doctor' && appointment.doctorId !== user.id && savedAssessment?.submittedBy !== user.id) {
       return sendJson(response, 404, { error: 'Appointment not found in your assigned caseload.' });
     }
-    if (assessmentMatch[2]) {
+    if (assessmentMatch[2] === '.pdf' || assessmentMatch[2] === '.docx'
+      || assessmentMatch[2] === '.preview' || assessmentMatch[2] === '.print') {
       if (!savedAssessment) return sendJson(response, 404, { error: 'This assessment has not been saved yet.' });
+      const answers = savedAssessmentAnswers(savedAssessment.assessmentJson, appointment);
+      if (assessmentMatch[2] === '.docx') {
+        const document = await generateAssessmentDocx(answers);
+        response.writeHead(200, {
+          'Content-Type': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+          'Content-Disposition': `attachment; filename="assessment-${appointment.appointmentNumber}.docx"`,
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff'
+        });
+        return response.end(document);
+      }
+      if (assessmentMatch[2] === '.preview' || assessmentMatch[2] === '.print') {
+        const html = generateAssessmentHtml(appointment.appointmentNumber, answers, assessmentMatch[2] === '.print');
+        response.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff'
+        });
+        return response.end(html);
+      }
       try {
-        const pdf = await generateAssessmentPdf(appointment.appointmentNumber, savedAssessmentAnswers(savedAssessment.assessmentJson, appointment));
+        const pdf = await generateAssessmentPdf(appointment.appointmentNumber, answers);
         response.writeHead(200, {
           'Content-Type': 'application/pdf',
           'Content-Disposition': `inline; filename="assessment-${appointment.appointmentNumber}.pdf"`,
@@ -2449,7 +2542,13 @@ async function routeApi(request, response, url) {
         request.method === 'POST' ? new Date().toISOString() : null,
         request.method === 'POST' ? user.id : null, user.id);
     await audit(user.id, request.method === 'POST' ? 'patient_assessment_submitted' : 'patient_assessment_saved', 'appointment', appointment.id);
-    return sendJson(response, 200, { ok: true, status: nextStatus, answers, pdfUrl: `/api/appointments/${encodeURIComponent(appointment.id)}/assessment.pdf` });
+    return sendJson(response, 200, {
+      ok: true,
+      status: nextStatus,
+      answers,
+      pdfUrl: `/api/appointments/${encodeURIComponent(appointment.id)}/assessment.pdf`,
+      documentUrl: `/api/appointments/${encodeURIComponent(appointment.id)}/assessment.docx`
+    });
   }
 
   if (url.pathname === '/api/checkins' && request.method === 'POST') {

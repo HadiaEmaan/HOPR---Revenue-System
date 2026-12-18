@@ -11,6 +11,7 @@ const { inflateSync } = require('node:zlib');
 const { spawn, spawnSync } = require('node:child_process');
 const { DatabaseSync } = require('node:sqlite');
 const { PDFDocument } = require('pdf-lib');
+const JSZip = require('jszip');
 const ExcelJS = require('exceljs');
 const { parsePatientWorkbook } = require('./patient-history-import');
 
@@ -327,7 +328,7 @@ test('Vercel-bundled static assets stay in sync with root assets', () => {
     'gymkhana.png',
     'invoice.png',
     'clinic.jpeg',
-    'Patient History & Assessment Form.pdf'
+    'Patient History & Assessment Form.docx'
   ];
   for (const assetName of assetNames) {
     assert.deepEqual(
@@ -952,8 +953,8 @@ test('server enforces sessions, roles, doctor scope and audit masking', async t 
     specialTests: 'SPECIAL TESTS',
     provisionalDiagnosis: 'DIAGNOSIS',
     treatmentPlan: 'TREATMENT PLAN',
-    homeExercisePlan: 'HOME EXERCISE',
-    adviceEducation: 'ADVICE'
+    homeExercisePlan: 'HOME EXERCISE <unsafe>',
+    adviceEducation: 'ADVICE <script>alert(1)</script>'
   };
   const savedAssessment = await request(`/api/appointments/${firstAppointmentId}/assessment`, {
     method: 'PUT', cookie: doctorA.cookie, body: JSON.stringify({ answers })
@@ -975,6 +976,36 @@ test('server enforces sessions, roles, doctor scope and audit masking', async t 
   for (const answer of ['SPECIAL TESTS', 'DIAGNOSIS', 'TREATMENT PLAN', 'HOME EXERCISE', 'ADVICE']) {
     assert.ok(pdfPageHasText(generatedAssessmentPdf, 3, answer), `${answer} should appear in its field on the final template page`);
   }
+  const assessmentDocx = await fetch(`${baseUrl}/api/appointments/${firstAppointmentId}/assessment.docx`, { headers: { Cookie: doctorA.cookie } });
+  assert.equal(assessmentDocx.status, 200);
+  assert.match(assessmentDocx.headers.get('content-type'), /wordprocessingml\.document/);
+  assert.match(assessmentDocx.headers.get('content-disposition'), /assessment-\d+\.docx/);
+  const wordArchive = await JSZip.loadAsync(Buffer.from(await assessmentDocx.arrayBuffer()));
+  const wordDocumentXml = await wordArchive.file('word/document.xml').async('string');
+  assert.equal((wordDocumentXml.match(/<w:tbl\b/g) || []).length, 23, 'the completed Word document should preserve all original assessment boxes');
+  const wordParagraphs = wordDocumentXml.match(/<w:p\b[\s\S]*?<\/w:p>/g) || [];
+  for (const [label, value] of [
+    ['Patient Name:', 'Private Person One'],
+    ['Age:', '42'],
+    ['Gender:', 'Female'],
+    ['Contact no:', '03000000001'],
+    ['Date of Assessment:', clinicToday]
+  ]) {
+    assert.ok(wordParagraphs.some(paragraph => paragraph.includes(label) && paragraph.includes(value)), `${label} should align its value in the same Word paragraph`);
+  }
+  assert.match(wordDocumentXml, /TREATMENT PLAN/, 'the Word assessment should include the treatment plan');
+  assert.match(wordDocumentXml, /HOME EXERCISE &lt;unsafe&gt;/, 'the Word assessment should populate section 22 and escape XML values');
+  assert.match(wordDocumentXml, /ADVICE &lt;script&gt;alert\(1\)&lt;\/script&gt;/, 'the Word assessment should populate section 23 and escape XML values');
+  assert.match(wordDocumentXml, /w:hRule="atLeast"/, 'Word answer boxes should keep automatic row height for long answers');
+  const assessmentPreview = await fetch(`${baseUrl}/api/appointments/${firstAppointmentId}/assessment.preview`, { headers: { Cookie: doctorA.cookie } });
+  assert.equal(assessmentPreview.status, 200);
+  assert.match(assessmentPreview.headers.get('content-type'), /text\/html/);
+  const assessmentPreviewHtml = await assessmentPreview.text();
+  assert.match(assessmentPreviewHtml, /HOME EXERCISE/, 'the preview should show the last assessment fields');
+  assert.match(assessmentPreviewHtml, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/, 'assessment text should be escaped in the HTML preview');
+  const assessmentPrint = await fetch(`${baseUrl}/api/appointments/${firstAppointmentId}/assessment.print`, { headers: { Cookie: doctorA.cookie } });
+  assert.equal(assessmentPrint.status, 200);
+  assert.match(await assessmentPrint.text(), /window\.print\(\)/, 'the print view should open the browser print dialog automatically');
   assert.equal((await request(`/api/appointments/${firstAppointmentId}/assessment`, { cookie: adminCookie })).body.answers.treatmentPlan, 'TREATMENT PLAN');
   assert.equal((await request(`/api/appointments/${firstAppointmentId}/assessment`, {
     method: 'PUT', cookie: manager.cookie, body: JSON.stringify({ answers: { ...answers, treatmentPlan: 'Manager correction.' } })
@@ -1025,7 +1056,7 @@ test('server enforces sessions, roles, doctor scope and audit masking', async t 
   assert.equal(indexPage.headers.get('cache-control'), 'no-cache');
   assert.match(indexPage.headers.get('content-security-policy'), /frame-src 'self'/, 'the assessment PDF preview should be allowed to load in a same-origin frame');
   const indexPageSource = await indexPage.text();
-  assert.match(indexPageSource, /secure-app\.js\?v=patient-history-xlsx-restore-20261204c/, 'the latest patient history import and restore code should load as a fresh client bundle');
+  assert.match(indexPageSource, /secure-app\.js\?v=assessment-word-document-20261218a/, 'the updated assessment Word preview should load as a fresh client bundle');
   assert.match(indexPageSource, /id="packageSelection" name="packageSelection"/, 'check-in should capture explicit package purchases');
   assert.match(indexPageSource, /name="packagePurchaseDate" type="date"/, 'package purchases should record their purchase date');
   assert.match(indexPageSource, /id="appointmentIdField" hidden>Appointment ID<input name="appointmentIdPreview" readonly placeholder="Generated after saving"/, 'appointment IDs should stay automatically generated');
@@ -1058,8 +1089,9 @@ test('server enforces sessions, roles, doctor scope and audit masking', async t 
   assert.match(assessmentUiSource, /data-action="open-patient-full-record"/, 'the full patient record column should include an Open action');
   assert.match(assessmentUiSource, /function showPatientFullRecord\(record\)/, 'the full patient record should open a dedicated timeline');
   assert.match(assessmentUiSource, /function hasAssessmentAnswer\(value\)/, 'zero-valued answers should be treated as saved history');
-  assert.match(assessmentUiSource, /assessment-preview-toolbar[\s\S]*Open full PDF/, 'the assessment preview should offer the complete PDF');
-  assert.match(assessmentUiSource, /toolbar=1&navpanes=0/, 'the assessment preview should show PDF page controls');
+  assert.match(assessmentUiSource, /assessment-preview-toolbar[\s\S]*Open Word file/, 'the assessment preview should offer the filled Word document');
+  assert.match(assessmentUiSource, /const baseUrl = `\/api\/appointments\/\$\{encodeURIComponent\(dialog\.assessmentState\.appointmentId\)\}\/assessment`[\s\S]*baseUrl}\.docx/, 'the open action should download the filled Word document');
+  assert.match(assessmentUiSource, /assessment\.print/, 'the print action should use the aligned auto-sizing print view');
   assert.match(assessmentUiSource, /const deletePatientColumn = \['Patients', 'Appointments', 'New patients', 'Clinical records', 'Follow-ups'\]\.includes\(view\) && currentUser\.role === 'admin'/, 'appointment-specific delete columns should only be available to admins');
   assert.match(assessmentUiSource, /const deletePatientRecordColumn = view === 'Patients' && currentUser\.role === 'admin'/, 'the Patients page should expose a separate admin-only full-record delete option');
   assert.match(assessmentUiSource, /Delete options \(by Appointment ID\)/, 'the Patients page should visibly label both delete options as appointment-ID based');
@@ -1075,10 +1107,10 @@ test('server enforces sessions, roles, doctor scope and audit masking', async t 
   assert.match(assessmentUiSource, /statusLabel\(visit\.status\)/, 'appointment and queue views should show the shared in-progress label to every role');
   assert.match(assessmentUiSource, /if \(key === 'status'\) return text\(statusLabel\(row\[key\]\)\)/, 'workspace tables should show the shared in-progress label');
   assert.match(assessmentUiSource, /view === 'My patients' && currentUser\.role === 'doctor' && key === 'phone'/, 'doctor patient tables should not display phone numbers');
-  assert.match(assessmentUiSource, /data-action="print-assessment-pdf"/);
+  assert.match(assessmentUiSource, /data-action="print-assessment-document"/);
   assert.match(assessmentUiSource, /data-action="print-assessment"/);
   assert.match(assessmentUiSource, /Edit form/);
-  assert.match(assessmentUiSource, /window\.open\(pdfUrl, '_blank', 'noopener'\)/, 'assessment printing should open the full PDF without accessing the browser PDF viewer frame');
+  assert.match(assessmentUiSource, /window\.open\(printUrl, '_blank', 'noopener'\)/, 'assessment printing should open the generated print layout without depending on an embedded PDF viewer');
   assert.match(assessmentUiSource, /closeMobileNavigation\(\);[\s\S]*const section = button\.dataset\.section/, 'selecting a navigation item should close the mobile sidebar');
   assert.match(assessmentUiSource, /setAttribute\('aria-expanded', String\(isOpen\)\)/, 'the mobile navigation toggle should expose its expanded state');
   const dailyFootfall = await request(`/api/workspace?view=Footfall&date=${clinicToday}`, { cookie: gymkhana.cookie });
