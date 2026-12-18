@@ -1007,6 +1007,14 @@ test('server enforces sessions, roles, doctor scope and audit masking', async t 
   assert.match(wordDocumentXml, /HOME EXERCISE &lt;unsafe&gt;/, 'the Word assessment should populate section 22 and escape XML values');
   assert.match(wordDocumentXml, /ADVICE &lt;script&gt;alert\(1\)&lt;\/script&gt;/, 'the Word assessment should populate section 23 and escape XML values');
   assert.match(wordDocumentXml, /w:hRule="atLeast"/, 'Word answer boxes should keep automatic row height for long answers');
+  const blankOptionalDemographics = await request(`/api/appointments/${firstAppointmentId}/assessment`, {
+    method: 'PUT', cookie: doctorA.cookie,
+    body: JSON.stringify({ answers: { ...answers, age: '', contactNumber: '' } })
+  });
+  assert.equal(blankOptionalDemographics.response.status, 200);
+  const refreshedDemographics = await request(`/api/appointments/${firstAppointmentId}/assessment`, { cookie: doctorA.cookie });
+  assert.equal(refreshedDemographics.body.answers.age, '42', 'blank saved age should fall back to the appointment record');
+  assert.equal(refreshedDemographics.body.answers.contactNumber, '03000000001', 'blank saved contact should fall back to the patient record');
   const assessmentPreview = await fetch(`${baseUrl}${assessmentPreviewUrl}`, { headers: { Cookie: doctorA.cookie } });
   assert.equal(assessmentPreview.status, 200);
   assert.match(assessmentPreview.headers.get('content-type'), /text\/html/);
@@ -1054,6 +1062,10 @@ test('server enforces sessions, roles, doctor scope and audit masking', async t 
   try {
     const savedJson = legacyAssessmentDb.prepare('SELECT assessment_json FROM patient_assessments WHERE appointment_id = ?').get(firstAppointmentId).assessment_json;
     const legacyAnswers = JSON.parse(savedJson);
+    legacyAnswers.patientName = '';
+    legacyAnswers.age = '';
+    legacyAnswers.contactNumber = '';
+    legacyAnswers.assessmentDate = '';
     legacyAnswers.painSeverity = 0;
     legacyAssessmentDb.prepare('UPDATE patient_assessments SET assessment_json = ? WHERE appointment_id = ?').run(JSON.stringify(legacyAnswers), firstAppointmentId);
   } finally {
@@ -1061,6 +1073,16 @@ test('server enforces sessions, roles, doctor scope and audit masking', async t 
   }
   const zeroPainAssessment = await request(`/api/appointments/${firstAppointmentId}/assessment`, { cookie: adminCookie });
   assert.equal(zeroPainAssessment.body.answers.painSeverity, '0', 'legacy numeric zero pain ratings should be returned as visible form values');
+  assert.equal(zeroPainAssessment.body.answers.patientName, 'Private Person One', 'blank legacy patient names should fall back to the appointment record');
+  assert.equal(zeroPainAssessment.body.answers.age, '42', 'blank legacy ages should fall back to the patient record');
+  assert.equal(zeroPainAssessment.body.answers.contactNumber, '03000000001', 'blank legacy contact numbers should fall back to the patient record');
+  assert.equal(zeroPainAssessment.body.answers.assessmentDate, clinicToday, 'blank legacy assessment dates should fall back to the appointment date');
+  const legacyDemographicDocx = await fetch(`${baseUrl}/api/appointments/${firstAppointmentId}/assessment.docx`, { headers: { Cookie: adminCookie } });
+  const legacyDemographicArchive = await JSZip.loadAsync(Buffer.from(await legacyDemographicDocx.arrayBuffer()));
+  const legacyDemographicXml = await legacyDemographicArchive.file('word/document.xml').async('string');
+  assert.ok((legacyDemographicXml.match(/<w:p\b[\s\S]*?<\/w:p>/g) || []).some(paragraph =>
+    paragraph.includes('Patient Name:') && paragraph.includes('Private Person One')
+  ), 'the generated Word document should restore patient demographics from appointment data');
   const zeroPainPdf = await fetch(`${baseUrl}/api/appointments/${firstAppointmentId}/assessment.pdf`, { headers: { Cookie: adminCookie } });
   assert.equal(zeroPainPdf.status, 200, 'a zero pain rating should not break PDF generation');
   assert.ok((await PDFDocument.load(Buffer.from(await zeroPainPdf.arrayBuffer()))).getPageCount() >= 4);

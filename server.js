@@ -121,6 +121,7 @@ const assessmentFields = [
   ['treatmentPlan', 'Treatment plan'], ['homeExercisePlan', 'Home exercise plan'], ['adviceEducation', 'Advice and education']
 ];
 const assessmentFieldNames = new Set(assessmentFields.map(([key]) => key));
+const appointmentBackedAssessmentFields = new Set(['patientName', 'age', 'contactNumber', 'assessmentDate']);
 
 function activeConnection() {
   return requestContext.getStore()?.transaction || dbClient;
@@ -850,7 +851,7 @@ function savedAssessmentAnswers(serializedAnswers, appointment) {
   if (!savedAnswers || typeof savedAnswers !== 'object' || Array.isArray(savedAnswers)) return answers;
   for (const [key] of assessmentFields) {
     const value = savedAnswers[key];
-    if (typeof value === 'string') answers[key] = value;
+    if (typeof value === 'string' && (value.trim() || !appointmentBackedAssessmentFields.has(key))) answers[key] = value;
     else if (typeof value === 'number' && Number.isFinite(value)) answers[key] = String(value);
   }
   return answers;
