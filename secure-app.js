@@ -1026,7 +1026,7 @@ function loadAssessmentDocument(dialog) {
   const baseUrl = `/api/appointments/${encodeURIComponent(dialog.assessmentState.appointmentId)}/assessment`;
   printButton.disabled = true;
   frame.onload = () => { printButton.disabled = false; };
-  dialog.querySelector('[data-action="open-assessment-document"]').href = `${baseUrl}.docx`;
+  dialog.querySelector('[data-action="open-assessment-document"]').href = `${baseUrl}.preview`;
   frame.src = `${baseUrl}.preview`;
 }
 

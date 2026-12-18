@@ -1005,7 +1005,11 @@ test('server enforces sessions, roles, doctor scope and audit masking', async t 
   assert.match(assessmentPreviewHtml, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/, 'assessment text should be escaped in the HTML preview');
   const assessmentPrint = await fetch(`${baseUrl}/api/appointments/${firstAppointmentId}/assessment.print`, { headers: { Cookie: doctorA.cookie } });
   assert.equal(assessmentPrint.status, 200);
-  assert.match(await assessmentPrint.text(), /window\.print\(\)/, 'the print view should open the browser print dialog automatically');
+  const assessmentPrintHtml = await assessmentPrint.text();
+  assert.match(assessmentPrintHtml, /window\.print\(\)/, 'the print view should open the browser print dialog automatically');
+  assert.doesNotMatch(assessmentPreviewHtml, /print-action/, 'the document preview should not add a second, blue print button');
+  assert.doesNotMatch(assessmentPrintHtml, /print-action/, 'the print view should use the same document without a second print button');
+  assert.equal(assessmentPrintHtml.replace(/<script>window\.addEventListener\("load",\(\)=>window\.print\(\),\{once:true\}\)<\/script>/, ''), assessmentPreviewHtml, 'the preview and print output should show the same saved document');
   assert.equal((await request(`/api/appointments/${firstAppointmentId}/assessment`, { cookie: adminCookie })).body.answers.treatmentPlan, 'TREATMENT PLAN');
   assert.equal((await request(`/api/appointments/${firstAppointmentId}/assessment`, {
     method: 'PUT', cookie: manager.cookie, body: JSON.stringify({ answers: { ...answers, treatmentPlan: 'Manager correction.' } })
@@ -1056,7 +1060,7 @@ test('server enforces sessions, roles, doctor scope and audit masking', async t 
   assert.equal(indexPage.headers.get('cache-control'), 'no-cache');
   assert.match(indexPage.headers.get('content-security-policy'), /frame-src 'self'/, 'the assessment PDF preview should be allowed to load in a same-origin frame');
   const indexPageSource = await indexPage.text();
-  assert.match(indexPageSource, /secure-app\.js\?v=assessment-word-document-20261218a/, 'the updated assessment Word preview should load as a fresh client bundle');
+  assert.match(indexPageSource, /secure-app\.js\?v=assessment-word-preview-print-20261218b/, 'the updated assessment Word preview should load as a fresh client bundle');
   assert.match(indexPageSource, /id="packageSelection" name="packageSelection"/, 'check-in should capture explicit package purchases');
   assert.match(indexPageSource, /name="packagePurchaseDate" type="date"/, 'package purchases should record their purchase date');
   assert.match(indexPageSource, /id="appointmentIdField" hidden>Appointment ID<input name="appointmentIdPreview" readonly placeholder="Generated after saving"/, 'appointment IDs should stay automatically generated');
@@ -1090,7 +1094,7 @@ test('server enforces sessions, roles, doctor scope and audit masking', async t 
   assert.match(assessmentUiSource, /function showPatientFullRecord\(record\)/, 'the full patient record should open a dedicated timeline');
   assert.match(assessmentUiSource, /function hasAssessmentAnswer\(value\)/, 'zero-valued answers should be treated as saved history');
   assert.match(assessmentUiSource, /assessment-preview-toolbar[\s\S]*Open Word file/, 'the assessment preview should offer the filled Word document');
-  assert.match(assessmentUiSource, /const baseUrl = `\/api\/appointments\/\$\{encodeURIComponent\(dialog\.assessmentState\.appointmentId\)\}\/assessment`[\s\S]*baseUrl}\.docx/, 'the open action should download the filled Word document');
+  assert.match(assessmentUiSource, /open-assessment-document[\s\S]*baseUrl}\.preview/, 'the open action should open the filled Word preview without downloading it');
   assert.match(assessmentUiSource, /assessment\.print/, 'the print action should use the aligned auto-sizing print view');
   assert.match(assessmentUiSource, /const deletePatientColumn = \['Patients', 'Appointments', 'New patients', 'Clinical records', 'Follow-ups'\]\.includes\(view\) && currentUser\.role === 'admin'/, 'appointment-specific delete columns should only be available to admins');
   assert.match(assessmentUiSource, /const deletePatientRecordColumn = view === 'Patients' && currentUser\.role === 'admin'/, 'the Patients page should expose a separate admin-only full-record delete option');
