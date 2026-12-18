@@ -328,7 +328,9 @@ test('Vercel-bundled static assets stay in sync with root assets', () => {
     'gymkhana.png',
     'invoice.png',
     'clinic.jpeg',
-    'Patient History & Assessment Form.docx'
+    'Patient History & Assessment Form.docx',
+    'docx-preview.min.js',
+    'jszip.min.js'
   ];
   for (const assetName of assetNames) {
     assert.deepEqual(
@@ -1001,15 +1003,22 @@ test('server enforces sessions, roles, doctor scope and audit masking', async t 
   assert.equal(assessmentPreview.status, 200);
   assert.match(assessmentPreview.headers.get('content-type'), /text\/html/);
   const assessmentPreviewHtml = await assessmentPreview.text();
-  assert.match(assessmentPreviewHtml, /HOME EXERCISE/, 'the preview should show the last assessment fields');
-  assert.match(assessmentPreviewHtml, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/, 'assessment text should be escaped in the HTML preview');
+  assert.match(assessmentPreviewHtml, /docx\.renderAsync/, 'the preview should render the generated Word document itself');
+  assert.match(assessmentPreviewHtml, /assessment\.docx/, 'the preview should load the generated Word document without downloading it');
+  assert.match(assessmentPreviewHtml, /@media screen\{body\{overflow-x:auto\}#docx-content>\.docx-wrapper\{width:max-content;min-width:100%\}\}/, 'the Word page should remain fully visible in narrow preview windows');
+  assert.match(assessmentPreviewHtml, /hideWrapperOnPrint:true/, 'the print layout should not add screen-preview margins around the original page');
   const assessmentPrint = await fetch(`${baseUrl}/api/appointments/${firstAppointmentId}/assessment.print`, { headers: { Cookie: doctorA.cookie } });
   assert.equal(assessmentPrint.status, 200);
   const assessmentPrintHtml = await assessmentPrint.text();
   assert.match(assessmentPrintHtml, /window\.print\(\)/, 'the print view should open the browser print dialog automatically');
   assert.doesNotMatch(assessmentPreviewHtml, /print-action/, 'the document preview should not add a second, blue print button');
   assert.doesNotMatch(assessmentPrintHtml, /print-action/, 'the print view should use the same document without a second print button');
-  assert.equal(assessmentPrintHtml.replace(/<script>window\.addEventListener\("load",\(\)=>window\.print\(\),\{once:true\}\)<\/script>/, ''), assessmentPreviewHtml, 'the preview and print output should show the same saved document');
+  assert.equal(assessmentPrintHtml.replace('data-auto-print="true"', 'data-auto-print="false"'), assessmentPreviewHtml, 'the preview and print output should render the same Word template');
+  const zipBrowserScript = await fetch(`${baseUrl}/jszip.min.js`);
+  assert.equal(zipBrowserScript.status, 200, 'the Word renderer should have its archive library available');
+  const docxPreviewScript = await fetch(`${baseUrl}/docx-preview.min.js`);
+  assert.equal(docxPreviewScript.status, 200, 'the Word renderer script should be served locally');
+  assert.match(await docxPreviewScript.text(), /renderAsync/, 'the bundled Word renderer should expose its render API');
   assert.equal((await request(`/api/appointments/${firstAppointmentId}/assessment`, { cookie: adminCookie })).body.answers.treatmentPlan, 'TREATMENT PLAN');
   assert.equal((await request(`/api/appointments/${firstAppointmentId}/assessment`, {
     method: 'PUT', cookie: manager.cookie, body: JSON.stringify({ answers: { ...answers, treatmentPlan: 'Manager correction.' } })

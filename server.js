@@ -29,7 +29,9 @@ const bundledStaticFiles = new Map([
   ['invoice.png', require.resolve('./api/static/invoice.png')],
   ['clinic.jpeg', require.resolve('./api/static/clinic.jpeg')],
   ['Patient History & Assessment Form.pdf', require.resolve('./api/static/Patient History & Assessment Form.pdf')],
-  ['Patient History & Assessment Form.docx', require.resolve('./api/static/Patient History & Assessment Form.docx')]
+  ['Patient History & Assessment Form.docx', require.resolve('./api/static/Patient History & Assessment Form.docx')],
+  ['docx-preview.min.js', require.resolve('./api/static/docx-preview.min.js')],
+  ['jszip.min.js', require.resolve('./api/static/jszip.min.js')]
 ]);
 const rootCandidates = [...new Set([
   __dirname,
@@ -1021,16 +1023,11 @@ async function generateAssessmentDocx(answers) {
   return archive.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
 }
 
-function generateAssessmentHtml(appointmentNumber, answers, autoPrint = false) {
-  const demographics = assessmentFields.slice(0, 5).map(([key, label]) =>
-    `<div class="demographic"><strong>${escapeAssessmentHtml(label)}</strong><div>${escapeAssessmentHtml(answers[key] || '')}</div></div>`
-  ).join('');
-  const fields = assessmentFields.slice(5).map(([key, label], index) =>
-    `<section class="field"><h2>${index + 2}. ${escapeAssessmentHtml(label)}</h2><div class="answer">${escapeAssessmentHtml(answers[key] || '')}</div></section>`
-  ).join('');
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Patient History &amp; Assessment - Appointment #${escapeAssessmentHtml(appointmentNumber)}</title><style>
-    *{box-sizing:border-box}body{max-width:210mm;margin:0 auto;padding:16px;color:#162a3a;font:11pt/1.45 Arial,sans-serif}h1{margin:0 0 5mm;text-align:center;color:#103c68;font-size:18pt}.appointment{text-align:center;margin:0 0 7mm;color:#536674;font-size:10pt}.demographics{border:1.5px solid #222;margin-bottom:6mm}.demographic{display:grid;grid-template-columns:minmax(42mm,1fr) 2fr;gap:4mm;min-height:9mm;padding:2mm 3mm;border-bottom:1px solid #bbb}.demographic:last-child{border-bottom:0}.field{margin:0 0 5mm;break-inside:avoid;page-break-inside:avoid}.field h2{margin:0 0 2mm;font-size:11pt}.answer{min-height:10mm;padding:2.5mm 3mm;border:1px solid #222;white-space:pre-wrap;overflow-wrap:anywhere}@media screen{body{margin:20px auto;padding:16mm;box-shadow:0 2px 20px #0002;background:#fff}}@media print{@page{size:A4 portrait;margin:14mm}body{max-width:none;margin:0;padding:0}.demographic,.answer{-webkit-print-color-adjust:exact;print-color-adjust:exact}}
-    </style></head><body><h1>Patient History &amp; Assessment Form</h1><p class="appointment">Appointment #${escapeAssessmentHtml(appointmentNumber)}</p><div class="demographics">${demographics}</div>${fields}${autoPrint ? '<script>window.addEventListener("load",()=>window.print(),{once:true})</script>' : ''}</body></html>`;
+function generateAssessmentHtml(appointmentId, appointmentNumber, autoPrint = false) {
+  const documentUrl = `/api/appointments/${encodeURIComponent(appointmentId)}/assessment.docx`;
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Patient History &amp; Assessment Form · Appointment #${escapeAssessmentHtml(appointmentNumber)}</title><style>body{margin:0;background:#f2f2f2}@media screen{body{overflow-x:auto}#docx-content>.docx-wrapper{width:max-content;min-width:100%}}#docx-status{padding:18px;text-align:center;color:#334b5b;font:14px Arial,sans-serif}</style></head><body data-auto-print="${autoPrint}"><div id="docx-status" role="status">Loading Word document…</div><div id="docx-styles"></div><div id="docx-content"></div><script src="/jszip.min.js"></script><script src="/docx-preview.min.js"></script><script>
+    (async()=>{const response=await fetch('${documentUrl}',{credentials:'same-origin',cache:'no-store'});if(!response.ok)throw new Error('Word document request failed ('+response.status+').');await docx.renderAsync(await response.arrayBuffer(),document.getElementById('docx-content'),document.getElementById('docx-styles'),{inWrapper:true,breakPages:true,hideWrapperOnPrint:true});document.getElementById('docx-status').remove();if(document.body.dataset.autoPrint==='true')setTimeout(()=>window.print(),0)})().catch(error=>{console.error('Assessment Word preview failed:',error);document.getElementById('docx-status').textContent='Unable to open the assessment document. Please reload and try again.'});
+  </script></body></html>`;
 }
 
 function jsonBody(request, maxBytes = 12000) {
@@ -2464,7 +2461,7 @@ async function routeApi(request, response, url) {
         return response.end(document);
       }
       if (assessmentMatch[2] === '.preview' || assessmentMatch[2] === '.print') {
-        const html = generateAssessmentHtml(appointment.appointmentNumber, answers, assessmentMatch[2] === '.print');
+        const html = generateAssessmentHtml(appointment.id, appointment.appointmentNumber, assessmentMatch[2] === '.print');
         response.writeHead(200, {
           'Content-Type': 'text/html; charset=utf-8',
           'Cache-Control': 'no-store',
