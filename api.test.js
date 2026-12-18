@@ -328,9 +328,7 @@ test('Vercel-bundled static assets stay in sync with root assets', () => {
     'gymkhana.png',
     'invoice.png',
     'clinic.jpeg',
-    'Patient History & Assessment Form.docx',
-    'docx-preview.min.js',
-    'jszip.min.js'
+    'Patient History & Assessment Form.docx'
   ];
   for (const assetName of assetNames) {
     assert.deepEqual(
@@ -367,7 +365,7 @@ test('API adapter resolves route paths when req.url is only /api/index', () => {
       { url: '/api/index', originalUrl: '/login', headers: {} },
       { url: '/api/index', method: 'GET', headers: { referer: 'https://hopr.example/api/setup-status' } },
       { url: '/api/appointments/apt_test/assessment.docx', method: 'GET', headers: { referer: 'https://hopr.example/api/appointments/apt_test/assessment.preview' } },
-      { url: '/jszip.min.js', method: 'GET', headers: { referer: 'https://hopr.example/api/appointments/apt_test/assessment.preview' } },
+      { url: '/styles.css', method: 'GET', headers: { referer: 'https://hopr.example/api/appointments/apt_test/assessment.preview' } },
       { url: '/api/index', method: 'POST', headers: {} },
       { url: '/api/index', method: 'POST', headers: { referer: 'https://hopr.example/api/users' } },
       { url: '/api/index', method: 'POST', headers: { 'x-pms-path': '/api/logout' } },
@@ -1019,13 +1017,24 @@ test('server enforces sessions, roles, doctor scope and audit masking', async t 
   assert.equal(assessmentPreview.status, 200);
   assert.match(assessmentPreview.headers.get('content-type'), /text\/html/);
   const assessmentPreviewHtml = await assessmentPreview.text();
-  assert.match(assessmentPreviewHtml, /docx\.renderAsync/, 'the preview should render the generated Word document itself');
-  assert.match(assessmentPreviewHtml, /assessment\.docx/, 'the preview should load the generated Word document without downloading it');
-  assert.match(assessmentPreviewHtml, /#docx-content>\.docx-wrapper\{width:max-content;min-width:0\}/, 'the Word page should be allowed to scale to narrow preview windows');
-  assert.match(assessmentPreviewHtml, /#docx-content \.docx span\{overflow-wrap:normal;word-break:normal\}/, 'assessment text should wrap between words instead of splitting them');
-  assert.match(assessmentPreviewHtml, /wrapper\.style\.zoom=String\(Math\.min\(1,document\.documentElement\.clientWidth\/wrapper\.offsetWidth\)\)/, 'the preview should fit the full Word page within its viewport');
-  assert.match(assessmentPreviewHtml, /beforeprint/, 'screen scaling should be cleared when printing the original page dimensions');
-  assert.match(assessmentPreviewHtml, /hideWrapperOnPrint:true/, 'the print layout should not add screen-preview margins around the original page');
+  assert.doesNotMatch(assessmentPreviewHtml, /docx\.renderAsync|assessment\.docx/, 'the preview should no longer depend on browser-side Word rendering');
+  assert.match(assessmentPreviewHtml, /<h2>1\. Demographics<\/h2>/, 'the manual form should retain the template demographics heading');
+  for (const [heading, value] of [
+    ['Patient Name:', 'Private Person One'],
+    ['Age:', '42'],
+    ['Gender:', 'Female'],
+    ['Contact no:', '03000000001'],
+    ['Date of Assessment:', clinicToday]
+  ]) {
+    assert.ok(assessmentPreviewHtml.includes(heading) && assessmentPreviewHtml.includes(value), `${heading} should be visible in the demographics box`);
+  }
+  for (const heading of ['2. Presenting complain', '3. Current Sign &amp; Symptoms', '20. Provisional Diagnosis', '21. Treatment Plan', '22. Home exercise plan', '23. Advice and Education']) {
+    assert.ok(assessmentPreviewHtml.includes(heading), `${heading} should be included in the manual assessment form`);
+  }
+  assert.equal((assessmentPreviewHtml.match(/class="assessment-answer-box"/g) || []).length, 22, 'every assessment field should have its own answer box');
+  assert.match(assessmentPreviewHtml, /min-height:\.58in/, 'answer boxes should grow naturally for long responses');
+  assert.match(assessmentPreviewHtml, /@page\{size:letter portrait;margin:\.65in\}/, 'the printed form should use letter paper with a small top margin');
+  assert.match(assessmentPreviewHtml, /HOME EXERCISE &lt;unsafe&gt;/, 'long answer content should be escaped in the manual form');
   const assessmentPrint = await fetch(`${baseUrl}/api/appointments/${firstAppointmentId}/assessment.print`, { headers: { Cookie: doctorA.cookie } });
   assert.equal(assessmentPrint.status, 200);
   const assessmentPrintHtml = await assessmentPrint.text();
@@ -1033,11 +1042,6 @@ test('server enforces sessions, roles, doctor scope and audit masking', async t 
   assert.doesNotMatch(assessmentPreviewHtml, /print-action/, 'the document preview should not add a second, blue print button');
   assert.doesNotMatch(assessmentPrintHtml, /print-action/, 'the print view should use the same document without a second print button');
   assert.equal(assessmentPrintHtml.replace('data-auto-print="true"', 'data-auto-print="false"'), assessmentPreviewHtml, 'the preview and print output should render the same Word template');
-  const zipBrowserScript = await fetch(`${baseUrl}/jszip.min.js`, { headers: { Referer: previewReferer } });
-  assert.equal(zipBrowserScript.status, 200, 'the Word renderer should have its archive library available');
-  const docxPreviewScript = await fetch(`${baseUrl}/docx-preview.min.js`, { headers: { Referer: previewReferer } });
-  assert.equal(docxPreviewScript.status, 200, 'the Word renderer script should be served locally');
-  assert.match(await docxPreviewScript.text(), /renderAsync/, 'the bundled Word renderer should expose its render API');
   assert.equal((await request(`/api/appointments/${firstAppointmentId}/assessment`, { cookie: adminCookie })).body.answers.treatmentPlan, 'TREATMENT PLAN');
   assert.equal((await request(`/api/appointments/${firstAppointmentId}/assessment`, {
     method: 'PUT', cookie: manager.cookie, body: JSON.stringify({ answers: { ...answers, treatmentPlan: 'Manager correction.' } })

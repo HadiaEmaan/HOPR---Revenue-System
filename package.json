@@ -9,7 +9,6 @@
   },
   "dependencies": {
     "@libsql/client": "^0.18.0",
-    "docx-preview": "^0.4.1",
     "exceljs": "^4.4.0",
     "jszip": "^3.10.2",
     "pdf-lib": "^1.17.1"

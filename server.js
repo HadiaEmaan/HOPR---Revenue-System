@@ -29,9 +29,7 @@ const bundledStaticFiles = new Map([
   ['invoice.png', require.resolve('./api/static/invoice.png')],
   ['clinic.jpeg', require.resolve('./api/static/clinic.jpeg')],
   ['Patient History & Assessment Form.pdf', require.resolve('./api/static/Patient History & Assessment Form.pdf')],
-  ['Patient History & Assessment Form.docx', require.resolve('./api/static/Patient History & Assessment Form.docx')],
-  ['docx-preview.min.js', require.resolve('./api/static/docx-preview.min.js')],
-  ['jszip.min.js', require.resolve('./api/static/jszip.min.js')]
+  ['Patient History & Assessment Form.docx', require.resolve('./api/static/Patient History & Assessment Form.docx')]
 ]);
 const rootCandidates = [...new Set([
   __dirname,
@@ -1024,11 +1022,41 @@ async function generateAssessmentDocx(answers) {
   return archive.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
 }
 
-function generateAssessmentHtml(appointmentId, appointmentNumber, autoPrint = false) {
-  const documentUrl = `/api/appointments/${encodeURIComponent(appointmentId)}/assessment.docx`;
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Patient History &amp; Assessment Form · Appointment #${escapeAssessmentHtml(appointmentNumber)}</title><style>body{margin:0;background:#f2f2f2}@media screen{body{overflow-x:auto}#docx-content>.docx-wrapper{width:max-content;min-width:0}#docx-content .docx span{overflow-wrap:normal;word-break:normal}}#docx-status{padding:18px;text-align:center;color:#334b5b;font:14px Arial,sans-serif}</style></head><body data-auto-print="${autoPrint}"><div id="docx-status" role="status">Loading Word document…</div><div id="docx-styles"></div><div id="docx-content"></div><script src="/jszip.min.js"></script><script src="/docx-preview.min.js"></script><script>
-    const fitDocumentToViewport=()=>{const wrapper=document.querySelector('#docx-content>.docx-wrapper');if(!wrapper)return;if(!window.matchMedia('screen').matches){wrapper.style.zoom='';return}wrapper.style.zoom=String(Math.min(1,document.documentElement.clientWidth/wrapper.offsetWidth))};(async()=>{const response=await fetch('${documentUrl}',{credentials:'same-origin',cache:'no-store'});if(!response.ok)throw new Error('Word document request failed ('+response.status+').');await docx.renderAsync(await response.arrayBuffer(),document.getElementById('docx-content'),document.getElementById('docx-styles'),{inWrapper:true,breakPages:true,hideWrapperOnPrint:true});document.getElementById('docx-status').remove();fitDocumentToViewport();window.addEventListener('resize',fitDocumentToViewport);window.addEventListener('beforeprint',fitDocumentToViewport);window.addEventListener('afterprint',fitDocumentToViewport);if(document.body.dataset.autoPrint==='true')setTimeout(()=>window.print(),0)})().catch(error=>{console.error('Assessment Word preview failed:',error);document.getElementById('docx-status').textContent='Unable to open the assessment document. Please reload and try again.'});
-  </script></body></html>`;
+function generateAssessmentHtml(appointmentNumber, answers, autoPrint = false) {
+  const demographicLabels = ['Patient Name', 'Age', 'Gender', 'Contact no', 'Date of Assessment'];
+  const demographics = assessmentFields.slice(0, 5).map(([key], index) =>
+    `<div class="assessment-demographic-row"><strong>${index + 1}) ${demographicLabels[index]}:</strong><span>${escapeAssessmentHtml(answers[key] || '')}</span></div>`
+  ).join('');
+  const sectionHeadings = [
+    'Presenting complain',
+    'Current Sign & Symptoms',
+    'Pain Severity (VAS Scale 0–10):',
+    'Aggravating Factors:',
+    'Relieving Factors:',
+    'Sleep/Night pain:',
+    'Previous Injuries / Surgeries related to presenting complain',
+    'Comorbid conditions',
+    'Current Medications',
+    'Allergies:',
+    'Posture:',
+    'Gait:',
+    'Swelling / Deformity:',
+    'Observation:',
+    'Active Range of Motion (ROM):',
+    'Passive Range of Motion (ROM):',
+    'Muscle Strength (MMT):',
+    'Special Tests:',
+    'Provisional Diagnosis',
+    'Treatment Plan',
+    'Home exercise plan',
+    'Advice and Education'
+  ];
+  const sections = assessmentFields.slice(5).map(([key], index) =>
+    `<section class="assessment-document-section"><h2>${index + 2}. ${escapeAssessmentHtml(sectionHeadings[index])}</h2><div class="assessment-answer-box">${escapeAssessmentHtml(answers[key] || '')}</div></section>`
+  ).join('');
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Patient History &amp; Assessment Form · Appointment #${escapeAssessmentHtml(appointmentNumber)}</title><style>
+    *{box-sizing:border-box}body{margin:0;background:#62676a;color:#111;font-family:Arial,sans-serif}.assessment-document{width:min(8.5in,calc(100vw - 32px));min-height:11in;margin:16px auto;padding:.58in .65in .65in;background:#fff;box-shadow:0 2px 12px #0003}.assessment-document h1{margin:0 0 20px;color:#0c3470;text-align:center;font:700 16pt/1.2 "Times New Roman",serif}.assessment-document h2{margin:10px 0 6px;font:700 11.5pt/1.2 "Times New Roman",serif}.assessment-demographics{margin:0 0 13px;border:1px solid #222;padding:4px 0}.assessment-demographic-row{display:flex;align-items:baseline;min-height:17px;padding:0 6px 0 27px;font:700 11pt/1.2 "Times New Roman",serif}.assessment-demographic-row span{margin-left:4px;font:11pt/1.3 Arial,sans-serif;white-space:pre-wrap;overflow-wrap:anywhere}.assessment-document-section{margin:0 0 11px;break-inside:avoid-page;page-break-inside:avoid}.assessment-answer-box{min-height:.58in;padding:6px;border:1px solid #222;font:11pt/1.35 Arial,sans-serif;white-space:pre-wrap;overflow-wrap:anywhere;word-break:normal}.assessment-demographics,.assessment-answer-box{-webkit-print-color-adjust:exact;print-color-adjust:exact}@media screen and (max-width:650px){.assessment-document{width:100%;margin:0;padding:30px 20px;box-shadow:none}}@page{size:letter portrait;margin:.65in}@media print{body{background:#fff}.assessment-document{width:auto;min-height:0;margin:0;padding:0;box-shadow:none}.assessment-document-section{break-inside:avoid-page;page-break-inside:avoid}}
+  </style></head><body data-auto-print="${autoPrint}"><main class="assessment-document"><h1>Patient History &amp; Assessment Form</h1><h2>1. Demographics</h2><div class="assessment-demographics">${demographics}</div>${sections}</main><script>if(document.body.dataset.autoPrint==='true')window.addEventListener('load',()=>window.print(),{once:true})</script></body></html>`;
 }
 
 function jsonBody(request, maxBytes = 12000) {
@@ -2462,7 +2490,7 @@ async function routeApi(request, response, url) {
         return response.end(document);
       }
       if (assessmentMatch[2] === '.preview' || assessmentMatch[2] === '.print') {
-        const html = generateAssessmentHtml(appointment.id, appointment.appointmentNumber, assessmentMatch[2] === '.print');
+        const html = generateAssessmentHtml(appointment.appointmentNumber, answers, assessmentMatch[2] === '.print');
         response.writeHead(200, {
           'Content-Type': 'text/html; charset=utf-8',
           'Cache-Control': 'no-store',
