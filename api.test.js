@@ -1005,6 +1005,37 @@ test('server enforces sessions, roles, doctor scope and audit masking', async t 
   assert.match(wordDocumentXml, /HOME EXERCISE &lt;unsafe&gt;/, 'the Word assessment should populate section 22 and escape XML values');
   assert.match(wordDocumentXml, /ADVICE &lt;script&gt;alert\(1\)&lt;\/script&gt;/, 'the Word assessment should populate section 23 and escape XML values');
   assert.match(wordDocumentXml, /w:hRule="atLeast"/, 'Word answer boxes should keep automatic row height for long answers');
+  assert.equal((await request(`/api/appointments/${firstAppointmentId}/assessment/word-link`, { method: 'POST' })).response.status, 401, 'Word links should require an authenticated user');
+  const unauthorizedWordLink = await request(`/api/appointments/${firstAppointmentId}/assessment/word-link`, { method: 'POST', cookie: doctorB.cookie });
+  assert.equal(unauthorizedWordLink.response.status, 404, 'doctors should not create Word links for another doctor\'s assessment');
+  const wordLink = await request(`/api/appointments/${firstAppointmentId}/assessment/word-link`, { method: 'POST', cookie: doctorA.cookie });
+  assert.equal(wordLink.response.status, 200, JSON.stringify(wordLink.body));
+  assert.match(wordLink.body.url, /^\/api\/assessment-word\?token=[A-Za-z0-9_-]{43}$/);
+  const wordToken = new URL(wordLink.body.url, baseUrl).searchParams.get('token');
+  const wordLinkDb = new DatabaseSync(path.join(tempDir, 'clinic.sqlite'));
+  try {
+    const storedWordToken = wordLinkDb.prepare('SELECT token_hash FROM assessment_document_links WHERE appointment_id = ?').get(firstAppointmentId);
+    assert.ok(storedWordToken);
+    assert.notEqual(storedWordToken.token_hash, wordToken, 'the temporary link table should only store a token hash');
+  } finally {
+    wordLinkDb.close();
+  }
+  const wordDocumentFromOffice = await fetch(new URL(wordLink.body.url, baseUrl));
+  assert.equal(wordDocumentFromOffice.status, 200, 'the temporary URL should fetch the document without a browser session');
+  assert.match(wordDocumentFromOffice.headers.get('content-type'), /wordprocessingml\.document/);
+  assert.match(wordDocumentFromOffice.headers.get('content-disposition'), /assessment-\d+\.docx/);
+  assert.equal(Buffer.from(await wordDocumentFromOffice.arrayBuffer()).subarray(0, 2).toString(), 'PK');
+  const expiredWordLink = await request(`/api/appointments/${firstAppointmentId}/assessment/word-link`, { method: 'POST', cookie: doctorA.cookie });
+  assert.equal(expiredWordLink.response.status, 200);
+  const expiredToken = new URL(expiredWordLink.body.url, baseUrl).searchParams.get('token');
+  const expiredTokenHash = crypto.createHash('sha256').update(expiredToken).digest('hex');
+  const expiryDb = new DatabaseSync(path.join(tempDir, 'clinic.sqlite'));
+  try {
+    expiryDb.prepare('UPDATE assessment_document_links SET expires_at = ? WHERE token_hash = ?').run(Date.now() - 1, expiredTokenHash);
+  } finally {
+    expiryDb.close();
+  }
+  assert.equal((await fetch(new URL(expiredWordLink.body.url, baseUrl))).status, 404, 'expired Word links should not serve documents');
   const blankOptionalDemographics = await request(`/api/appointments/${firstAppointmentId}/assessment`, {
     method: 'PUT', cookie: doctorA.cookie,
     body: JSON.stringify({ answers: { ...answers, age: '', contactNumber: '' } })
@@ -1106,7 +1137,7 @@ test('server enforces sessions, roles, doctor scope and audit masking', async t 
   assert.equal(indexPage.headers.get('cache-control'), 'no-cache');
   assert.match(indexPage.headers.get('content-security-policy'), /frame-src 'self'/, 'the assessment PDF preview should be allowed to load in a same-origin frame');
   const indexPageSource = await indexPage.text();
-  assert.match(indexPageSource, /secure-app\.js\?v=assessment-word-preview-print-20261218b/, 'the updated assessment Word preview should load as a fresh client bundle');
+  assert.match(indexPageSource, /secure-app\.js\?v=assessment-word-launch-20260601a/, 'the updated Word-launch behavior should load as a fresh client bundle');
   assert.match(indexPageSource, /id="packageSelection" name="packageSelection"/, 'check-in should capture explicit package purchases');
   assert.match(indexPageSource, /name="packagePurchaseDate" type="date"/, 'package purchases should record their purchase date');
   assert.match(indexPageSource, /id="appointmentIdField" hidden>Appointment ID<input name="appointmentIdPreview" readonly placeholder="Generated after saving"/, 'appointment IDs should stay automatically generated');
@@ -1140,7 +1171,7 @@ test('server enforces sessions, roles, doctor scope and audit masking', async t 
   assert.match(assessmentUiSource, /function showPatientFullRecord\(record\)/, 'the full patient record should open a dedicated timeline');
   assert.match(assessmentUiSource, /function hasAssessmentAnswer\(value\)/, 'zero-valued answers should be treated as saved history');
   assert.match(assessmentUiSource, /assessment-preview-toolbar[\s\S]*Open Word file/, 'the assessment preview should offer the filled Word document');
-  assert.match(assessmentUiSource, /open-assessment-document[\s\S]*baseUrl}\.preview/, 'the open action should open the filled Word preview without downloading it');
+  assert.match(assessmentUiSource, /baseUrl}\/word-link[\s\S]*ms-word:ofe\|u\|/, 'the open action should launch the saved assessment in Microsoft Word');
   assert.match(assessmentUiSource, /assessment\.print/, 'the print action should use the aligned auto-sizing print view');
   assert.match(assessmentUiSource, /const deletePatientColumn = \['Patients', 'Appointments', 'New patients', 'Clinical records', 'Follow-ups'\]\.includes\(view\) && currentUser\.role === 'admin'/, 'appointment-specific delete columns should only be available to admins');
   assert.match(assessmentUiSource, /const deletePatientRecordColumn = view === 'Patients' && currentUser\.role === 'admin'/, 'the Patients page should expose a separate admin-only full-record delete option');

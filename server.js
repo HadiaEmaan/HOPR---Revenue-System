@@ -444,6 +444,12 @@ await db.exec(`
   );
   CREATE INDEX IF NOT EXISTS sessions_user_idx ON sessions(user_id);
   CREATE INDEX IF NOT EXISTS sessions_expiry_idx ON sessions(expires_at);
+  CREATE TABLE IF NOT EXISTS assessment_document_links (
+    token_hash TEXT PRIMARY KEY,
+    appointment_id TEXT NOT NULL REFERENCES appointments(id) ON DELETE CASCADE,
+    expires_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS assessment_document_links_expiry_idx ON assessment_document_links(expires_at);
   CREATE TABLE IF NOT EXISTS login_failures (
     address_hash TEXT PRIMARY KEY,
     failure_count INTEGER NOT NULL DEFAULT 0,
@@ -841,6 +847,14 @@ function emptyAssessment(patient, appointmentDate) {
     contactNumber: patient.phone || patient.contactNumber || '',
     assessmentDate: appointmentDate || ''
   };
+}
+
+async function getAssessmentAppointment(appointmentId) {
+  return db.prepare(`SELECT a.id, a.doctor_id AS doctorId, a.appointment_date AS appointmentDate,
+    COALESCE(NULLIF(a.visit_category, ''), a.visit_type) AS visit, ref.appointment_number AS appointmentNumber,
+    p.name AS patientName, p.age, p.phone AS contactNumber, p.membership_id AS membershipId, p.condition
+    FROM appointments a JOIN appointment_references ref ON ref.appointment_id = a.id
+    JOIN patients p ON p.id = a.patient_id WHERE a.id = ?`).get(appointmentId);
 }
 
 function savedAssessmentAnswers(serializedAnswers, appointment) {
@@ -1876,6 +1890,28 @@ async function routeApi(request, response, url) {
   if (['POST', 'PATCH', 'DELETE'].includes(request.method)) assertSameOrigin(request);
   await cleanupExpiredPatientHistoryImports();
 
+  if (url.pathname === '/api/assessment-word' && ['GET', 'HEAD'].includes(request.method)) {
+    const token = url.searchParams.get('token') || '';
+    if (!/^[A-Za-z0-9_-]{43}$/.test(token)) return sendJson(response, 404, { error: 'Word document link is invalid or expired.' });
+    const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+    const documentLink = await db.prepare('SELECT appointment_id AS appointmentId, expires_at AS expiresAt FROM assessment_document_links WHERE token_hash = ?').get(tokenHash);
+    if (!documentLink || documentLink.expiresAt <= Date.now()) return sendJson(response, 404, { error: 'Word document link is invalid or expired.' });
+    const appointment = await getAssessmentAppointment(documentLink.appointmentId);
+    const savedAssessment = appointment && appointment.visit === 'New patient'
+      ? await db.prepare('SELECT assessment_json AS assessmentJson FROM patient_assessments WHERE appointment_id = ?').get(appointment.id)
+      : null;
+    if (!appointment || !savedAssessment) return sendJson(response, 404, { error: 'Assessment not found.' });
+    const document = await generateAssessmentDocx(savedAssessmentAnswers(savedAssessment.assessmentJson, appointment));
+    response.writeHead(200, {
+      'Content-Type': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      'Content-Disposition': `attachment; filename="assessment-${appointment.appointmentNumber}.docx"`,
+      'Cache-Control': 'private, no-store',
+      'Referrer-Policy': 'no-referrer',
+      'X-Content-Type-Options': 'nosniff'
+    });
+    return response.end(request.method === 'HEAD' ? undefined : document);
+  }
+
   if (url.pathname === '/api/setup-status' && request.method === 'GET') {
     const adminExists = Boolean(await db.prepare("SELECT id FROM users WHERE role = 'admin' LIMIT 1").get());
     const setupRequired = !adminExists && process.env.NODE_ENV !== 'production';
@@ -1963,6 +1999,27 @@ async function routeApi(request, response, url) {
   }
 
   const user = await getUser(request);
+  const assessmentWordLinkMatch = url.pathname.match(/^\/api\/appointments\/([A-Za-z0-9_-]+)\/assessment\/word-link$/);
+  if (assessmentWordLinkMatch && request.method === 'POST') {
+    if (!user) return sendJson(response, 401, { error: 'Authentication required.' });
+    if (!requireRole(user, ['admin', 'manager', 'doctor'])) return sendJson(response, 403, { error: 'Patient assessments are not available to your role.' });
+    const appointment = await getAssessmentAppointment(assessmentWordLinkMatch[1]);
+    if (!appointment || appointment.visit !== 'New patient') return sendJson(response, 404, { error: 'New-patient appointment not found.' });
+    const savedAssessment = await db.prepare('SELECT submitted_by AS submittedBy FROM patient_assessments WHERE appointment_id = ?').get(appointment.id);
+    if (!savedAssessment) return sendJson(response, 404, { error: 'This assessment has not been saved yet.' });
+    if (user.role === 'doctor' && appointment.doctorId !== user.id && savedAssessment.submittedBy !== user.id) {
+      return sendJson(response, 404, { error: 'Appointment not found in your assigned caseload.' });
+    }
+    const token = crypto.randomBytes(32).toString('base64url');
+    const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+    const expiresAt = Date.now() + 15 * 60 * 1000;
+    await db.prepare('DELETE FROM assessment_document_links WHERE expires_at <= ?').run(Date.now());
+    await db.prepare('INSERT INTO assessment_document_links (token_hash, appointment_id, expires_at) VALUES (?, ?, ?)')
+      .run(tokenHash, appointment.id, expiresAt);
+    return sendJson(response, 200, { url: `/api/assessment-word?token=${encodeURIComponent(token)}` }, {
+      'Referrer-Policy': 'no-referrer'
+    });
+  }
   if (url.pathname === '/api/session' && request.method === 'GET') {
     if (!user) return sendJson(response, 401, { error: 'Authentication required.' });
     return sendJson(response, 200, { user: { id: user.id, email: user.email, name: user.name, role: user.role, roleLabel: labels[user.role] } });

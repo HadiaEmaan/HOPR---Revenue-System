@@ -1023,10 +1023,29 @@ function showAssessmentEditor(data) {
 function loadAssessmentDocument(dialog) {
   const frame = dialog.querySelector('.assessment-document-frame');
   const printButton = dialog.querySelector('[data-action="print-assessment-document"]');
+  const openButton = dialog.querySelector('[data-action="open-assessment-document"]');
   const baseUrl = `/api/appointments/${encodeURIComponent(dialog.assessmentState.appointmentId)}/assessment`;
   printButton.disabled = true;
   frame.onload = () => { printButton.disabled = false; };
-  dialog.querySelector('[data-action="open-assessment-document"]').href = `${baseUrl}.preview`;
+  openButton.href = '#';
+  openButton.setAttribute('aria-disabled', 'true');
+  openButton.onclick = event => {
+    if (openButton.getAttribute('aria-disabled') !== 'true') return;
+    event.preventDefault();
+    showToast('Preparing the Word file. Please try again in a moment.');
+  };
+  api(`${baseUrl}/word-link`, { method: 'POST' }).then(result => {
+    const documentUrl = new URL(result.url, window.location.origin);
+    if (documentUrl.origin !== window.location.origin) throw new Error('The Word document link must remain on this site.');
+    openButton.href = `ms-word:ofe|u|${documentUrl.href}`;
+    openButton.setAttribute('aria-disabled', 'false');
+  }).catch(error => {
+    console.error('Unable to prepare the Word document link:', error);
+    openButton.href = `${baseUrl}.docx`;
+    openButton.textContent = 'Download Word file';
+    openButton.setAttribute('aria-disabled', 'false');
+    showToast(`Unable to open Microsoft Word: ${error.message}`);
+  });
   frame.src = `${baseUrl}.preview`;
 }
 
