@@ -1013,7 +1013,10 @@ test('server enforces sessions, roles, doctor scope and audit masking', async t 
   const assessmentPreviewHtml = await assessmentPreview.text();
   assert.match(assessmentPreviewHtml, /docx\.renderAsync/, 'the preview should render the generated Word document itself');
   assert.match(assessmentPreviewHtml, /assessment\.docx/, 'the preview should load the generated Word document without downloading it');
-  assert.match(assessmentPreviewHtml, /@media screen\{body\{overflow-x:auto\}#docx-content>\.docx-wrapper\{width:max-content;min-width:100%\}\}/, 'the Word page should remain fully visible in narrow preview windows');
+  assert.match(assessmentPreviewHtml, /#docx-content>\.docx-wrapper\{width:max-content;min-width:0\}/, 'the Word page should be allowed to scale to narrow preview windows');
+  assert.match(assessmentPreviewHtml, /#docx-content \.docx span\{overflow-wrap:normal;word-break:normal\}/, 'assessment text should wrap between words instead of splitting them');
+  assert.match(assessmentPreviewHtml, /wrapper\.style\.zoom=String\(Math\.min\(1,document\.documentElement\.clientWidth\/wrapper\.offsetWidth\)\)/, 'the preview should fit the full Word page within its viewport');
+  assert.match(assessmentPreviewHtml, /beforeprint/, 'screen scaling should be cleared when printing the original page dimensions');
   assert.match(assessmentPreviewHtml, /hideWrapperOnPrint:true/, 'the print layout should not add screen-preview margins around the original page');
   const assessmentPrint = await fetch(`${baseUrl}/api/appointments/${firstAppointmentId}/assessment.print`, { headers: { Cookie: doctorA.cookie } });
   assert.equal(assessmentPrint.status, 200);
