@@ -3501,8 +3501,10 @@ async function handler(request, response) {
       apiPathFromSource(firstHeaderString(headers['x-matched-path'])),
       apiPathFromSource(firstHeaderString(headers['x-invoke-path'])),
       apiPathFromRouteMatches(firstHeaderString(headers['x-now-route-matches'])),
-      request.method === 'GET' ? apiPathFromReferer(firstHeaderString(headers.referer)) : null,
       url.pathname,
+      request.method === 'GET' && normalizeApiPath(url.pathname) === '/api/index'
+        ? apiPathFromReferer(firstHeaderString(headers.referer))
+        : null,
       apiPathFromSource(firstHeaderString(headers['x-pms-path']))
     ].map(value => value instanceof URL ? value : parseApiPathCandidate(value)).find(Boolean);
     if (!targetPath) {

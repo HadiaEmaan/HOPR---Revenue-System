@@ -130,8 +130,10 @@ function resolveRequestPath(request, url = new URL(request.url || '/', `http://$
     apiPathFromSource(firstString(headers['x-matched-path'])),
     apiPathFromSource(firstString(headers['x-invoke-path'])),
     pathFromRouteMatches(firstString(headers['x-now-route-matches'])),
-    request.method === 'GET' ? apiPathFromReferer(firstString(headers.referer)) : null,
     url.pathname,
+    request.method === 'GET' && normalizeApiPath(url.pathname) === '/api/index'
+      ? apiPathFromReferer(firstString(headers.referer))
+      : null,
     apiPathFromSource(firstString(headers['x-pms-path']))
   ];
   return candidates.map(value => value instanceof URL ? value : parseApiPath(value)).find(Boolean)

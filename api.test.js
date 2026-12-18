@@ -366,6 +366,8 @@ test('API adapter resolves route paths when req.url is only /api/index', () => {
       { url: '/api/index', headers: { 'x-matched-path': '/api/api/setup-status/' } },
       { url: '/api/index', originalUrl: '/login', headers: {} },
       { url: '/api/index', method: 'GET', headers: { referer: 'https://hopr.example/api/setup-status' } },
+      { url: '/api/appointments/apt_test/assessment.docx', method: 'GET', headers: { referer: 'https://hopr.example/api/appointments/apt_test/assessment.preview' } },
+      { url: '/jszip.min.js', method: 'GET', headers: { referer: 'https://hopr.example/api/appointments/apt_test/assessment.preview' } },
       { url: '/api/index', method: 'POST', headers: {} },
       { url: '/api/index', method: 'POST', headers: { referer: 'https://hopr.example/api/users' } },
       { url: '/api/index', method: 'POST', headers: { 'x-pms-path': '/api/logout' } },
@@ -394,6 +396,8 @@ test('API adapter resolves route paths when req.url is only /api/index', () => {
       '/api/setup-status',
       '/api/login',
       '/api/setup-status',
+      '/api/appointments/apt_test/assessment.docx',
+      null,
       '/api/login',
       '/api/login',
       '/api/logout',
@@ -978,7 +982,11 @@ test('server enforces sessions, roles, doctor scope and audit masking', async t 
   for (const answer of ['SPECIAL TESTS', 'DIAGNOSIS', 'TREATMENT PLAN', 'HOME EXERCISE', 'ADVICE']) {
     assert.ok(pdfPageHasText(generatedAssessmentPdf, 3, answer), `${answer} should appear in its field on the final template page`);
   }
-  const assessmentDocx = await fetch(`${baseUrl}/api/appointments/${firstAppointmentId}/assessment.docx`, { headers: { Cookie: doctorA.cookie } });
+  const assessmentPreviewUrl = `/api/appointments/${firstAppointmentId}/assessment.preview`;
+  const previewReferer = `${baseUrl}${assessmentPreviewUrl}`;
+  const assessmentDocx = await fetch(`${baseUrl}/api/appointments/${firstAppointmentId}/assessment.docx`, {
+    headers: { Cookie: doctorA.cookie, Referer: previewReferer }
+  });
   assert.equal(assessmentDocx.status, 200);
   assert.match(assessmentDocx.headers.get('content-type'), /wordprocessingml\.document/);
   assert.match(assessmentDocx.headers.get('content-disposition'), /assessment-\d+\.docx/);
@@ -999,7 +1007,7 @@ test('server enforces sessions, roles, doctor scope and audit masking', async t 
   assert.match(wordDocumentXml, /HOME EXERCISE &lt;unsafe&gt;/, 'the Word assessment should populate section 22 and escape XML values');
   assert.match(wordDocumentXml, /ADVICE &lt;script&gt;alert\(1\)&lt;\/script&gt;/, 'the Word assessment should populate section 23 and escape XML values');
   assert.match(wordDocumentXml, /w:hRule="atLeast"/, 'Word answer boxes should keep automatic row height for long answers');
-  const assessmentPreview = await fetch(`${baseUrl}/api/appointments/${firstAppointmentId}/assessment.preview`, { headers: { Cookie: doctorA.cookie } });
+  const assessmentPreview = await fetch(`${baseUrl}${assessmentPreviewUrl}`, { headers: { Cookie: doctorA.cookie } });
   assert.equal(assessmentPreview.status, 200);
   assert.match(assessmentPreview.headers.get('content-type'), /text\/html/);
   const assessmentPreviewHtml = await assessmentPreview.text();
@@ -1014,9 +1022,9 @@ test('server enforces sessions, roles, doctor scope and audit masking', async t 
   assert.doesNotMatch(assessmentPreviewHtml, /print-action/, 'the document preview should not add a second, blue print button');
   assert.doesNotMatch(assessmentPrintHtml, /print-action/, 'the print view should use the same document without a second print button');
   assert.equal(assessmentPrintHtml.replace('data-auto-print="true"', 'data-auto-print="false"'), assessmentPreviewHtml, 'the preview and print output should render the same Word template');
-  const zipBrowserScript = await fetch(`${baseUrl}/jszip.min.js`);
+  const zipBrowserScript = await fetch(`${baseUrl}/jszip.min.js`, { headers: { Referer: previewReferer } });
   assert.equal(zipBrowserScript.status, 200, 'the Word renderer should have its archive library available');
-  const docxPreviewScript = await fetch(`${baseUrl}/docx-preview.min.js`);
+  const docxPreviewScript = await fetch(`${baseUrl}/docx-preview.min.js`, { headers: { Referer: previewReferer } });
   assert.equal(docxPreviewScript.status, 200, 'the Word renderer script should be served locally');
   assert.match(await docxPreviewScript.text(), /renderAsync/, 'the bundled Word renderer should expose its render API');
   assert.equal((await request(`/api/appointments/${firstAppointmentId}/assessment`, { cookie: adminCookie })).body.answers.treatmentPlan, 'TREATMENT PLAN');
